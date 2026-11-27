@@ -32,6 +32,9 @@ pub const HOST_TRANSFER_SIGNING_PREFIX: &str = "pocketshell-host-transfer-v1";
 /// `x25519_key_response`. MUST match `HOST_CAPS_SIGNING_PREFIX` in
 /// `mobile/src/services/hostAgentCaps.ts`.
 pub const HOST_CAPS_SIGNING_PREFIX: &str = "pocketshell-host-caps-v1";
+/// Domain separator for a phone's Web Desk grant (`web-desk/PROTOCOL.md` §2).
+/// A new tag, so it carries the new name.
+pub const DESK_GRANT_SIGNING_PREFIX: &str = "thumbdesk-desk-grant-v1";
 
 const HOST_TRANSFER_MAX_LIFETIME_SECS: i64 = 5 * 60;
 
