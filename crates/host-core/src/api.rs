@@ -187,13 +187,14 @@ impl BackendClient {
     }
 
     pub fn new(base_url: impl Into<String>) -> Self {
-        let client = Client::builder()
+        let client = crate::tls::http_client_builder()
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
-            // `Client::builder().build()` only fails if the TLS backend can't
-            // initialize, in which case a default client would fail too.
-            .unwrap_or_else(|_| Client::new());
+            // Fails only if the TLS backend can't initialize, which the
+            // shared config already did; a bare default client would have no
+            // TLS provider at all.
+            .expect("http client on the shared TLS config");
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             client,

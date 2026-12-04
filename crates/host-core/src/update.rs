@@ -134,7 +134,7 @@ fn is_musl() -> bool {
 /// last path segment. No GitHub API call (anonymous quota would be a
 /// problem for noisy update checks), no JSON parsing.
 pub async fn resolve_latest_tag(base_url: &str) -> Result<String> {
-    let client = reqwest::Client::builder()
+    let client = crate::tls::http_client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| HostError::Config(format!("build http client: {e}")))?;
@@ -279,7 +279,7 @@ fn plain_archive(info: &UpdateInfo) -> UpdateInfo {
 /// "no": the caller then falls back to the binary archive.
 async fn app_archive_exists(base_url: &str, tag: &str, target: &str) -> bool {
     let (_, url, _, _) = build_urls(base_url, tag, target, true);
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = crate::tls::http_client_builder()
         .timeout(Duration::from_secs(15))
         .build()
     else {
@@ -440,7 +440,7 @@ pub async fn download_and_install_with(
     } else {
         info
     };
-    let client = reqwest::Client::builder()
+    let client = crate::tls::http_client_builder()
         .timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| HostError::Config(format!("build http client: {e}")))?;
