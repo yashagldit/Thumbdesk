@@ -26,13 +26,11 @@
 //! Any message that does not open — a bad tag, a gap, plaintext after
 //! sealing started — fails the channel; the caller closes it.
 
+use crate::daemon::auth::{build_auth_message, AUTH_SENTINEL};
 use crate::pq::{ChannelMessage, ChannelOpener, ChannelSealer, HybridSecret, Side};
+use bytes::Bytes;
 use std::sync::{Arc, Mutex, PoisonError};
-use tracing::warn;
 use zeroize::Zeroizing;
-
-/// The PSAU sentinel (`daemon::auth::AUTH_SENTINEL`).
-const AUTH_SENTINEL: &[u8] = b"\x00PSAU";
 
 /// A peer's `peer_prk`. Shared by the peer task and its channels' seals;
 /// [`PeerSecret::clear`] at peer close drops the peer's reference, and each
@@ -96,7 +94,8 @@ enum Outbound {
 /// What to put on the wire for one outbound message.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Prepared {
-    Send(Vec<u8>),
+    /// A message that goes out unsealed is the caller's own buffer.
+    Send(Bytes),
     /// Not sent: a non-PSAU message on a hybrid channel before PSAU finished.
     Skip,
     /// The channel cannot carry it (and never will): close it.
@@ -278,12 +277,13 @@ impl ChannelSeal {
         self.order.lock().await
     }
 
-    /// One outbound message, in wire order (under [`Self::order`]).
-    pub fn prepare(&self, data: &[u8]) -> Prepared {
+    /// One outbound message, in wire order (under [`Self::order`]). What
+    /// goes out unsealed is `data` itself, not a copy.
+    pub fn prepare(&self, data: Bytes) -> Prepared {
         let mut outbound = lock(&self.outbound);
         match &mut *outbound {
-            Outbound::Sealed(sealer) => match sealer.seal_binary(data) {
-                Ok(sealed) => Prepared::Send(sealed),
+            Outbound::Sealed(sealer) => match sealer.seal_binary(&data) {
+                Ok(sealed) => Prepared::Send(Bytes::from(sealed)),
                 Err(err) => {
                     *outbound = Outbound::Failed;
                     Prepared::Fail(err.to_string())
@@ -291,9 +291,9 @@ impl ChannelSeal {
             },
             Outbound::Plain => {
                 let Mode::Psau { .. } = self.mode else {
-                    return Prepared::Send(data.to_vec());
+                    return Prepared::Send(data);
                 };
-                let Some(mut json) = psau_json(data) else {
+                let Some(mut json) = psau_json(&data) else {
                     return Prepared::Skip;
                 };
                 match psau_type(&json) {
@@ -309,7 +309,7 @@ impl ChannelSeal {
                         match nonce {
                             Some(nonce) => {
                                 *lock(&self.n_psau) = Some(nonce);
-                                Prepared::Send(data.to_vec())
+                                Prepared::Send(data)
                             }
                             None => {
                                 *outbound = Outbound::Failed;
@@ -327,12 +327,10 @@ impl ChannelSeal {
                             );
                         };
                         json["pq"] = serde_json::json!(1);
-                        let mut message = AUTH_SENTINEL.to_vec();
-                        message.extend(serde_json::to_vec(&json).unwrap_or_default());
                         *outbound = Outbound::Sealed(ChannelSealer::new(&k_ch, Side::Responder));
-                        Prepared::Send(message)
+                        Prepared::Send(Bytes::from(build_auth_message(&json)))
                     }
-                    _ => Prepared::Send(data.to_vec()),
+                    _ => Prepared::Send(data),
                 }
             }
             Outbound::AwaitKey => {
@@ -341,6 +339,14 @@ impl ChannelSeal {
             }
             Outbound::Failed => Prepared::Fail("channel already failed".into()),
         }
+    }
+}
+
+#[cfg(test)]
+impl ChannelSeal {
+    /// [`Self::prepare`] on a copy of `data`.
+    pub(crate) fn prepare_slice(&self, data: &[u8]) -> Prepared {
+        self.prepare(Bytes::copy_from_slice(data))
     }
 }
 
@@ -353,11 +359,6 @@ impl std::fmt::Debug for ChannelSeal {
     }
 }
 
-/// Log helper for callers that close a channel on a failed open.
-pub fn log_open_failure(err: &str) {
-    warn!("closing data channel: {err}");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,9 +366,7 @@ mod tests {
     use base64::Engine;
 
     fn psau(json: serde_json::Value) -> Vec<u8> {
-        let mut m = AUTH_SENTINEL.to_vec();
-        m.extend(serde_json::to_vec(&json).unwrap());
-        m
+        build_auth_message(&json)
     }
 
     /// A hybrid peer as both ends see it: the host's secret in a
@@ -390,7 +389,7 @@ mod tests {
 
     fn sent(p: Prepared) -> Vec<u8> {
         match p {
-            Prepared::Send(bytes) => bytes,
+            Prepared::Send(bytes) => bytes.to_vec(),
             other => panic!("expected a send, got {other:?}"),
         }
     }
@@ -400,13 +399,13 @@ mod tests {
         let peer = Arc::new(PeerSecret::default());
         let seal = ChannelSeal::for_peer("terminal-s", &peer, true);
         assert!(!seal.is_hybrid());
-        assert_eq!(sent(seal.prepare(b"hello")), b"hello");
+        assert_eq!(sent(seal.prepare_slice(b"hello")), b"hello");
         assert_eq!(seal.open(b"typed", false).unwrap(), b"typed");
 
         let (peer, _) = hybrid_peer();
         let legacy = ChannelSeal::for_peer("files-x", &peer, false);
         assert!(!legacy.is_hybrid(), "files- and agent- stay unsealed");
-        assert_eq!(sent(legacy.prepare(b"x")), b"x");
+        assert_eq!(sent(legacy.prepare_slice(b"x")), b"x");
     }
 
     #[test]
@@ -418,9 +417,9 @@ mod tests {
         let nonce_b64 = base64::engine::general_purpose::STANDARD.encode(nonce);
 
         // Nothing but PSAU leaves before auth_result.
-        assert_eq!(seal.prepare(b"early stats"), Prepared::Skip);
+        assert_eq!(seal.prepare_slice(b"early stats"), Prepared::Skip);
         let challenge = psau(serde_json::json!({"type": "auth_challenge", "nonce": nonce_b64}));
-        assert_eq!(sent(seal.prepare(&challenge)), challenge);
+        assert_eq!(sent(seal.prepare_slice(&challenge)), challenge);
 
         // The phone's response, then a sealed message it sent before the
         // host's auth_result arrived.
@@ -435,13 +434,13 @@ mod tests {
 
         // A successful auth_result goes plaintext with pq: 1 ...
         let result = psau(serde_json::json!({"type": "auth_result", "ok": true, "reason": null}));
-        let wire = sent(seal.prepare(&result));
+        let wire = sent(seal.prepare_slice(&result));
         let json = psau_json(&wire).unwrap();
         assert_eq!(json["pq"], 1);
         assert_eq!(json["ok"], true);
         assert!(seal.is_sealing());
         // ... and everything after it is sealed.
-        let out = sent(seal.prepare(b"\x00PSOBoutput"));
+        let out = sent(seal.prepare_slice(b"\x00PSOBoutput"));
         assert_eq!(
             out.len(),
             b"\x00PSOBoutput".len() + pq::CHANNEL_SEAL_OVERHEAD
@@ -457,13 +456,13 @@ mod tests {
         let (peer, _) = hybrid_peer();
         let seal = ChannelSeal::for_peer("stats-h", &peer, true);
         let nonce_b64 = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
-        sent(seal.prepare(&psau(
+        sent(seal.prepare_slice(&psau(
             serde_json::json!({"type": "auth_challenge", "nonce": nonce_b64}),
         )));
         let refused = psau(serde_json::json!({"type": "auth_result", "ok": false, "reason": "no"}));
-        assert_eq!(sent(seal.prepare(&refused)), refused);
+        assert_eq!(sent(seal.prepare_slice(&refused)), refused);
         assert!(!seal.is_sealing());
-        assert_eq!(seal.prepare(b"{\"cpu\":1}"), Prepared::Skip);
+        assert_eq!(seal.prepare_slice(b"{\"cpu\":1}"), Prepared::Skip);
     }
 
     #[test]
@@ -476,7 +475,7 @@ mod tests {
         let response = psau(serde_json::json!({"type": "auth_response"}));
 
         let seal = ChannelSeal::for_peer(label, &peer, true);
-        sent(seal.prepare(&psau(
+        sent(seal.prepare_slice(&psau(
             serde_json::json!({"type": "auth_challenge", "nonce": nonce_b64}),
         )));
         seal.open(&response, false).unwrap();
@@ -493,7 +492,7 @@ mod tests {
 
         // A gap (a dropped message) fails the tag.
         let seal = ChannelSeal::for_peer(label, &peer, true);
-        sent(seal.prepare(&psau(
+        sent(seal.prepare_slice(&psau(
             serde_json::json!({"type": "auth_challenge", "nonce": nonce_b64}),
         )));
         seal.open(&response, false).unwrap();
@@ -504,7 +503,7 @@ mod tests {
 
         // A text frame where a sealed one belongs.
         let seal = ChannelSeal::for_peer(label, &peer, true);
-        sent(seal.prepare(&psau(
+        sent(seal.prepare_slice(&psau(
             serde_json::json!({"type": "auth_challenge", "nonce": nonce_b64}),
         )));
         seal.open(&response, false).unwrap();
@@ -517,7 +516,7 @@ mod tests {
         let nonce = [5u8; 32];
         let nonce_b64 = base64::engine::general_purpose::STANDARD.encode(nonce);
         let seal = ChannelSeal::for_peer("terminal-a", &peer, true);
-        sent(seal.prepare(&psau(
+        sent(seal.prepare_slice(&psau(
             serde_json::json!({"type": "auth_challenge", "nonce": nonce_b64}),
         )));
         seal.open(&psau(serde_json::json!({"type": "auth_response"})), false)
@@ -533,13 +532,13 @@ mod tests {
         let (peer, _) = hybrid_peer();
         let seal = ChannelSeal::for_peer("terminal-a", &peer, true);
         let nonce_b64 = base64::engine::general_purpose::STANDARD.encode([5u8; 32]);
-        sent(seal.prepare(&psau(
+        sent(seal.prepare_slice(&psau(
             serde_json::json!({"type": "auth_challenge", "nonce": nonce_b64}),
         )));
         peer.clear();
         assert!(!peer.is_hybrid());
         let result = psau(serde_json::json!({"type": "auth_result", "ok": true}));
-        assert!(matches!(seal.prepare(&result), Prepared::Fail(_)));
+        assert!(matches!(seal.prepare_slice(&result), Prepared::Fail(_)));
     }
 
     /// An offer that re-keys a live peer between a channel's `auth_response`
@@ -553,7 +552,7 @@ mod tests {
         let nonce = [6u8; 32];
         let nonce_b64 = base64::engine::general_purpose::STANDARD.encode(nonce);
         let seal = ChannelSeal::for_peer(label, &peer, true);
-        sent(seal.prepare(&psau(
+        sent(seal.prepare_slice(&psau(
             serde_json::json!({"type": "auth_challenge", "nonce": nonce_b64}),
         )));
         seal.open(&psau(serde_json::json!({"type": "auth_response"})), false)
@@ -569,8 +568,8 @@ mod tests {
             b"in"
         );
         let result = psau(serde_json::json!({"type": "auth_result", "ok": true}));
-        sent(seal.prepare(&result));
-        let out = sent(seal.prepare(b"out"));
+        sent(seal.prepare_slice(&result));
+        let out = sent(seal.prepare_slice(b"out"));
         assert_eq!(
             phone_rx.open(&out).unwrap(),
             ChannelMessage::Binary(b"out".to_vec())
@@ -582,21 +581,21 @@ mod tests {
         let key = [4u8; 32];
         let source = ChannelSeal::fixed("host-transfer-t");
         assert!(matches!(
-            ChannelSeal::fixed("x").prepare(b"early"),
+            ChannelSeal::fixed("x").prepare_slice(b"early"),
             Prepared::Fail(_)
         ));
         let destination = ChannelSeal::fixed("host-transfer-t");
         source.install(&key, Side::Initiator);
         destination.install(&key, Side::Responder);
-        let frame = sent(source.prepare(b"upload_start"));
+        let frame = sent(source.prepare_slice(b"upload_start"));
         assert_eq!(destination.open(&frame, false).unwrap(), b"upload_start");
-        let reply = sent(destination.prepare(b"{\"status\":\"ok\"}"));
+        let reply = sent(destination.prepare_slice(b"{\"status\":\"ok\"}"));
         assert_eq!(source.open(&reply, false).unwrap(), b"{\"status\":\"ok\"}");
         assert!(destination.open(b"plain", false).is_err());
 
         let legacy = ChannelSeal::fixed("host-transfer-u");
         legacy.install_plain();
-        assert_eq!(sent(legacy.prepare(b"x")), b"x");
+        assert_eq!(sent(legacy.prepare_slice(b"x")), b"x");
         assert_eq!(legacy.open(b"y", false).unwrap(), b"y");
     }
 }

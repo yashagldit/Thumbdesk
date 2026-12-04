@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use base64::Engine;
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, AeadInPlace, KeyInit},
     ChaCha20Poly1305, Nonce,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -41,6 +41,16 @@ const HOST_TRANSFER_MAX_LIFETIME_SECS: i64 = 5 * 60;
 /// Direction flag for nonce construction — prevents nonce collision between sides.
 const DIRECTION_HOST_TO_MOBILE: u32 = 0x00000001;
 const DIRECTION_MOBILE_TO_HOST: u32 = 0x00000000;
+
+/// A 96-bit ChaCha20-Poly1305 nonce: the 4-byte big-endian direction, then
+/// the 8-byte big-endian counter. [`SessionCipher`] and the sealed data
+/// channels (`crate::pq`) both build theirs this way.
+pub(crate) fn direction_counter_nonce(direction: u32, counter: u64) -> Nonce {
+    let mut nonce = [0u8; 12];
+    nonce[..4].copy_from_slice(&direction.to_be_bytes());
+    nonce[4..].copy_from_slice(&counter.to_be_bytes());
+    nonce.into()
+}
 
 /// Ephemeral X25519 keypair for a single session.
 pub struct EphemeralKeypair {
@@ -131,23 +141,19 @@ impl SessionCipher {
         }
     }
 
-    /// Build a 96-bit nonce: 4 bytes direction + 8 bytes counter.
-    fn build_nonce(direction: u32, counter: u64) -> Nonce {
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[0..4].copy_from_slice(&direction.to_be_bytes());
-        nonce_bytes[4..12].copy_from_slice(&counter.to_be_bytes());
-        *Nonce::from_slice(&nonce_bytes)
-    }
-
-    /// Encrypt a plaintext payload. Returns (nonce_bytes, ciphertext).
-    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    /// The nonce the next outbound message is sealed with.
+    fn send_nonce(&self) -> Nonce {
         let direction = if self.is_host {
             DIRECTION_HOST_TO_MOBILE
         } else {
             DIRECTION_MOBILE_TO_HOST
         };
+        direction_counter_nonce(direction, self.send_counter)
+    }
 
-        let nonce = Self::build_nonce(direction, self.send_counter);
+    /// Encrypt a plaintext payload. Returns (nonce_bytes, ciphertext).
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+        let nonce = self.send_nonce();
         let ciphertext = self
             .cipher
             .encrypt(&nonce, plaintext)
@@ -156,6 +162,18 @@ impl SessionCipher {
         self.send_counter += 1;
 
         Ok((nonce.as_slice().to_vec(), ciphertext))
+    }
+
+    /// [`Self::encrypt`] in place: `buffer` (the plaintext) becomes the
+    /// ciphertext, so no copy of the plaintext is left behind. Returns the
+    /// nonce bytes.
+    pub(crate) fn encrypt_in_place(&mut self, buffer: &mut Vec<u8>) -> Result<Vec<u8>> {
+        let nonce = self.send_nonce();
+        self.cipher
+            .encrypt_in_place(&nonce, b"", buffer)
+            .map_err(|e| anyhow!("encryption failed: {}", e))?;
+        self.send_counter += 1;
+        Ok(nonce.as_slice().to_vec())
     }
 
     /// Decrypt a ciphertext payload. Validates nonce counter for replay protection.
@@ -451,6 +469,33 @@ pub fn verify_host_transfer_attestation(
     verify_key
         .verify(canonical.as_bytes(), &signature)
         .map_err(|e| anyhow!("host transfer attestation signature did not verify: {}", e))
+}
+
+/// Decode a stored base64 device public key into a `VerifyingKey`.
+///
+/// The error strings here are load-bearing: `daemon::auth::classify_ws_auth_failure`
+/// matches them by exact prefix to separate cryptographic failures from authz
+/// failures in the audit log. Do not reword them without updating that
+/// classifier.
+pub(crate) fn parse_device_verifying_key(
+    pub_key_b64: &str,
+) -> std::result::Result<VerifyingKey, String> {
+    let pub_key_bytes = base64::engine::general_purpose::STANDARD
+        .decode(pub_key_b64)
+        .map_err(|e| format!("invalid public key base64: {e}"))?;
+    let pub_key_bytes: [u8; 32] = pub_key_bytes
+        .try_into()
+        .map_err(|_| "public key must be 32 bytes".to_string())?;
+    VerifyingKey::from_bytes(&pub_key_bytes).map_err(|e| format!("invalid ed25519 public key: {e}"))
+}
+
+/// Decode a base64 Ed25519 signature. See `parse_device_verifying_key` for why
+/// the error strings must stay verbatim.
+pub(crate) fn parse_ed25519_signature(sig_b64: &str) -> std::result::Result<Signature, String> {
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(sig_b64)
+        .map_err(|e| format!("invalid signature base64: {e}"))?;
+    Signature::from_slice(&sig_bytes).map_err(|e| format!("invalid ed25519 signature: {e}"))
 }
 
 /// Decode a base64-encoded 32-byte Ed25519 seed into a `SigningKey`. The seed

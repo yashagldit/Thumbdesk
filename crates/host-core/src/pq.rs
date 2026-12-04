@@ -18,10 +18,10 @@
 use anyhow::{anyhow, bail, Result};
 use base64::Engine;
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
-    ChaCha20Poly1305, Nonce,
+    aead::{Aead, AeadInPlace, KeyInit},
+    ChaCha20Poly1305,
 };
-use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{SigningKey, Verifier};
 use hkdf::Hkdf;
 use ml_kem::{Decapsulate, KeyExport, MlKem768};
 use rand::rngs::OsRng;
@@ -32,7 +32,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::signaling_crypto::{
-    fresh_nonce_and_ts, parse_ed25519_signing_key, sign_b64, SessionCipher, SignedSdp,
+    direction_counter_nonce, fresh_nonce_and_ts, parse_device_verifying_key,
+    parse_ed25519_signature, parse_ed25519_signing_key, sign_b64, SessionCipher, SignedSdp,
     SignedX25519KeyResponse,
 };
 
@@ -55,19 +56,19 @@ pub const RELAY_KEY_INFO_PREFIX: &[u8] = b"thumbdesk-relay-v1";
 /// HKDF-Expand info prefix of a data channel's key (§3.2).
 pub const CHANNEL_KEY_INFO_PREFIX: &[u8] = b"thumbdesk-dc-v1";
 
-pub const MLKEM_SEED_LEN: usize = 64;
+const MLKEM_SEED_LEN: usize = 64;
 pub const MLKEM_EK_LEN: usize = 1184;
 pub const MLKEM_CT_LEN: usize = 1088;
 pub const SALT_LEN: usize = 32;
 /// Length of the PSAU challenge nonce a channel key is bound to.
-pub const N_PSAU_LEN: usize = 32;
+const N_PSAU_LEN: usize = 32;
 /// Bytes a sealed data-channel message adds: the kind byte and the tag.
 pub const CHANNEL_SEAL_OVERHEAD: usize = 17;
 
 /// Direction of messages the initiator (phone) sends on a sealed channel.
-pub const DIRECTION_INITIATOR_TO_RESPONDER: u32 = 0;
+const DIRECTION_INITIATOR_TO_RESPONDER: u32 = 0;
 /// Direction of messages the responder (host) sends on a sealed channel.
-pub const DIRECTION_RESPONDER_TO_INITIATOR: u32 = 1;
+const DIRECTION_RESPONDER_TO_INITIATOR: u32 = 1;
 
 fn b64() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::STANDARD
@@ -83,7 +84,7 @@ fn array32(bytes: &[u8], what: &str) -> Result<[u8; 32]> {
         .map_err(|_| anyhow!("{what} must be 32 bytes, got {}", bytes.len()))
 }
 
-fn decode_b64(value: &str, what: &str) -> Result<Vec<u8>> {
+pub(crate) fn decode_b64(value: &str, what: &str) -> Result<Vec<u8>> {
     b64()
         .decode(value)
         .map_err(|e| anyhow!("invalid base64 for {what}: {e}"))
@@ -201,6 +202,7 @@ impl HybridSecret {
         &self.public
     }
 
+    #[cfg(test)]
     pub fn transcript_hash(&self) -> [u8; 32] {
         self.th
     }
@@ -323,13 +325,21 @@ impl HybridInitiator {
 
     /// [`Self::finish`] from the `pq` object of an answer.
     pub fn finish_answer(self, answer: &PqAnswer) -> Result<HybridSecret> {
-        if answer.v != PQ_VERSION {
-            bail!("unsupported pq answer version {}", answer.v);
-        }
-        let x_r = decode_b64(&answer.x25519, "pq.x25519")?;
-        let ct = decode_b64(&answer.mlkem_ct, "pq.mlkem_ct")?;
-        let salt = decode_b64(&answer.salt, "pq.salt")?;
-        self.finish(&x_r, &ct, &salt)
+        let answer = answer.decode()?;
+        self.finish(&answer.x25519, &answer.ct, &answer.salt)
+    }
+
+    /// The public values of the exchange this initiator's offer and
+    /// `answer` make, for checking the responder's signature before
+    /// [`Self::finish`].
+    pub fn public_with(&self, answer: &HybridAnswerValues) -> HybridPublic {
+        HybridPublic::new(
+            self.x25519_public,
+            answer.x25519,
+            &self.ek,
+            &answer.ct,
+            answer.salt,
+        )
     }
 }
 
@@ -405,19 +415,33 @@ pub struct PqOffer {
 }
 
 impl PqOffer {
-    /// Decoded `(X_i, ek)`.
-    pub fn decode(&self) -> Result<([u8; 32], Vec<u8>)> {
+    /// Decoded `X_i` and `ek` (the `ek` check runs when it is responded to).
+    pub fn decode(&self) -> Result<HybridOffer> {
         if self.v != PQ_VERSION {
             bail!("unsupported pq offer version {}", self.v);
         }
-        let x_i = array32(&decode_b64(&self.x25519, "pq.x25519")?, "pq.x25519")?;
-        Ok((x_i, decode_b64(&self.mlkem_ek, "pq.mlkem_ek")?))
+        let x25519 = array32(&decode_b64(&self.x25519, "pq.x25519")?, "pq.x25519")?;
+        Ok(HybridOffer {
+            x25519,
+            ek: decode_b64(&self.mlkem_ek, "pq.mlkem_ek")?,
+        })
     }
+}
 
+/// A decoded [`PqOffer`]: `X_i` and `ek`, decoded once where the offer is
+/// read and carried to where it is answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HybridOffer {
+    /// `X_i`.
+    pub x25519: [u8; 32],
+    /// `ek`, not yet checked.
+    pub ek: Vec<u8>,
+}
+
+impl HybridOffer {
     /// Responds to this offer (see [`respond`]).
     pub fn respond(&self) -> Result<HybridResponse> {
-        let (x_i, ek) = self.decode()?;
-        respond(&x_i, &ek)
+        respond(&self.x25519, &self.ek)
     }
 }
 
@@ -429,6 +453,30 @@ pub struct PqAnswer {
     pub x25519: String,
     pub mlkem_ct: String,
     pub salt: String,
+}
+
+impl PqAnswer {
+    /// Decoded `X_r`, `ct` and `salt`.
+    pub fn decode(&self) -> Result<HybridAnswerValues> {
+        if self.v != PQ_VERSION {
+            bail!("unsupported pq answer version {}", self.v);
+        }
+        Ok(HybridAnswerValues {
+            x25519: array32(&decode_b64(&self.x25519, "pq.x25519")?, "pq.x25519")?,
+            ct: decode_b64(&self.mlkem_ct, "pq.mlkem_ct")?,
+            salt: array32(&decode_b64(&self.salt, "pq.salt")?, "pq.salt")?,
+        })
+    }
+}
+
+/// A decoded [`PqAnswer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HybridAnswerValues {
+    /// `X_r`.
+    pub x25519: [u8; 32],
+    /// `ct`, length not yet checked.
+    pub ct: Vec<u8>,
+    pub salt: [u8; 32],
 }
 
 // ---------------------------------------------------------------------------
@@ -476,13 +524,6 @@ pub enum ChannelMessage {
     Text(String),
 }
 
-fn channel_nonce(direction: u32, counter: u64) -> Nonce {
-    let mut nonce = [0u8; 12];
-    nonce[..4].copy_from_slice(&direction.to_be_bytes());
-    nonce[4..].copy_from_slice(&counter.to_be_bytes());
-    nonce.into()
-}
-
 /// Seals one direction of a channel. Seal in wire order (beside the send,
 /// never where a queued frame can still be dropped): the receiver's counter
 /// is implicit.
@@ -501,40 +542,47 @@ impl ChannelSealer {
         }
     }
 
-    /// `ChaCha20-Poly1305(k_ch, u32be(direction) || u64be(counter), kind ||
-    /// payload)`, no AAD: one binary message, 17 bytes longer than `payload`.
+    #[cfg(test)]
     pub fn seal(&mut self, kind: MessageKind, payload: &[u8]) -> Result<Vec<u8>> {
         self.seal_kind_byte(kind as u8, payload)
     }
 
+    #[cfg(test)]
     pub fn seal_text(&mut self, text: &str) -> Result<Vec<u8>> {
-        self.seal(MessageKind::Text, text.as_bytes())
+        self.seal_kind_byte(MessageKind::Text as u8, text.as_bytes())
     }
 
+    /// A binary message: what the host sends (the phone's handlers take
+    /// bytes either way).
     pub fn seal_binary(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
-        self.seal(MessageKind::Binary, payload)
+        self.seal_kind_byte(MessageKind::Binary as u8, payload)
     }
 
+    /// `ChaCha20-Poly1305(k_ch, u32be(direction) || u64be(counter), kind ||
+    /// payload)`, no AAD: one binary message, 17 bytes longer than `payload`.
+    /// Any kind byte (the tests seal unknown ones).
     fn seal_kind_byte(&mut self, kind: u8, payload: &[u8]) -> Result<Vec<u8>> {
         let next = self
             .counter
             .checked_add(1)
             .ok_or_else(|| anyhow!("channel counter exhausted"))?;
-        let mut plaintext = Zeroizing::new(Vec::with_capacity(1 + payload.len()));
-        plaintext.push(kind);
-        plaintext.extend_from_slice(payload);
-        let sealed = self
-            .cipher
-            .encrypt(
-                &channel_nonce(self.direction, self.counter),
-                plaintext.as_slice(),
+        // Sealed in place: the one buffer goes from plaintext to the message.
+        let mut message = Vec::with_capacity(CHANNEL_SEAL_OVERHEAD + payload.len());
+        message.push(kind);
+        message.extend_from_slice(payload);
+        self.cipher
+            .encrypt_in_place(
+                &direction_counter_nonce(self.direction, self.counter),
+                b"",
+                &mut message,
             )
             .map_err(|_| anyhow!("channel seal failed"))?;
         self.counter = next;
-        Ok(sealed)
+        Ok(message)
     }
 
     /// The counter the next message is sealed with.
+    #[cfg(test)]
     pub fn counter(&self) -> u64 {
         self.counter
     }
@@ -568,7 +616,7 @@ impl ChannelOpener {
             .ok_or_else(|| anyhow!("channel counter exhausted"))?;
         let mut plaintext = self
             .cipher
-            .decrypt(&channel_nonce(self.direction, self.counter), message)
+            .decrypt(&direction_counter_nonce(self.direction, self.counter), message)
             .map_err(|_| anyhow!("channel message failed to open"))?;
         self.counter = next;
         if plaintext.is_empty() {
@@ -585,6 +633,7 @@ impl ChannelOpener {
     }
 
     /// The counter the next message must carry.
+    #[cfg(test)]
     pub fn counter(&self) -> u64 {
         self.counter
     }
@@ -645,7 +694,7 @@ pub struct RelayFrame {
 }
 
 /// `u8 kind || u16be(len(session_id)) || session_id || u64be(offset) || body`.
-pub fn encode_relay_frame(
+fn encode_relay_frame(
     kind: RelayFrameKind,
     session_id: &str,
     offset: u64,
@@ -653,7 +702,8 @@ pub fn encode_relay_frame(
 ) -> Result<Vec<u8>> {
     let id_len =
         u16::try_from(session_id.len()).map_err(|_| anyhow!("terminal session id too long"))?;
-    let mut out = Vec::with_capacity(1 + 2 + session_id.len() + 8 + body.len());
+    // Room for the AEAD tag too: the frame is sealed in place.
+    let mut out = Vec::with_capacity(1 + 2 + session_id.len() + 8 + body.len() + 16);
     out.push(kind as u8);
     out.extend_from_slice(&id_len.to_be_bytes());
     out.extend_from_slice(session_id.as_bytes());
@@ -664,7 +714,7 @@ pub fn encode_relay_frame(
 
 /// Parses a relay frame's plaintext and checks the inner `session_id` and
 /// `offset` equal the clear ones, and the kind is one of `allowed`.
-pub fn decode_relay_frame(
+fn decode_relay_frame(
     plaintext: &[u8],
     session_id: &str,
     offset: u64,
@@ -709,11 +759,12 @@ pub fn seal_relay_frame(
     offset: u64,
     body: &[u8],
 ) -> Result<SealedRelayFrame> {
-    let plaintext = Zeroizing::new(encode_relay_frame(kind, session_id, offset, body)?);
-    let (nonce, ciphertext) = cipher.encrypt(&plaintext)?;
+    // Encrypted in place: no copy of the plaintext is left behind.
+    let mut frame = encode_relay_frame(kind, session_id, offset, body)?;
+    let nonce = cipher.encrypt_in_place(&mut frame)?;
     Ok(SealedRelayFrame {
         n: b64().encode(nonce),
-        c: b64().encode(ciphertext),
+        c: b64().encode(frame),
     })
 }
 
@@ -809,13 +860,8 @@ pub fn canonical_sdp_offer_v2_payload(
 }
 
 fn verify_b64(public_key_b64: &str, message: &str, sig_b64: &str, what: &str) -> Result<()> {
-    let key = array32(
-        &decode_b64(public_key_b64, "Ed25519 public key")?,
-        "Ed25519 public key",
-    )?;
-    let key = VerifyingKey::from_bytes(&key).map_err(|_| anyhow!("invalid Ed25519 public key"))?;
-    let signature = Signature::from_slice(&decode_b64(sig_b64, "signature")?)
-        .map_err(|_| anyhow!("{what} signature must be 64 bytes"))?;
+    let key = parse_device_verifying_key(public_key_b64).map_err(|e| anyhow!(e))?;
+    let signature = parse_ed25519_signature(sig_b64).map_err(|e| anyhow!("{what}: {e}"))?;
     key.verify(message.as_bytes(), &signature)
         .map_err(|_| anyhow!("{what} signature did not verify"))
 }

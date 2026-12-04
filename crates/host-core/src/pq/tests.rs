@@ -37,7 +37,7 @@ fn pq_offer_and_answer_objects_round_trip() {
     let initiator = HybridInitiator::generate();
     let offer: PqOffer =
         serde_json::from_value(serde_json::to_value(initiator.pq_offer()).unwrap()).unwrap();
-    let response = offer.respond().unwrap();
+    let response = offer.decode().unwrap().respond().unwrap();
     let answer: PqAnswer =
         serde_json::from_value(serde_json::to_value(response.pq_answer()).unwrap()).unwrap();
     let secret = initiator.finish_answer(&answer).unwrap();
@@ -45,7 +45,10 @@ fn pq_offer_and_answer_objects_round_trip() {
 
     let mut wrong_version = offer.clone();
     wrong_version.v = 2;
-    assert!(wrong_version.respond().is_err());
+    assert!(wrong_version.decode().is_err());
+    let mut wrong_answer = answer.clone();
+    wrong_answer.v = 2;
+    assert!(wrong_answer.decode().is_err());
 }
 
 #[test]
@@ -471,7 +474,7 @@ fn data_channel_vector(
         "kind": if kind == MessageKind::Text { "text" } else { "binary" },
         "kind_byte": kind as u8,
         "payload_b64": b64().encode(payload),
-        "nonce_b64": b64().encode(channel_nonce(sealer.direction, counter)),
+        "nonce_b64": b64().encode(direction_counter_nonce(sealer.direction, counter)),
         "aead_plaintext_b64": b64().encode(&aead_plaintext),
         "message_b64": b64().encode(&sealed),
     });
