@@ -132,6 +132,39 @@ pub async fn force_refresh(backend: &BackendClient, store: &mut StateStore) -> R
     refresh_with_lock(backend, store, true).await
 }
 
+/// Whether the access token is close enough to expiry that
+/// [`safe_refresh_if_needed`] would refresh it. Local and cheap: a JWT `exp`
+/// compare.
+pub fn access_token_expiring(store: &StateStore) -> bool {
+    store
+        .state
+        .auth
+        .as_ref()
+        .is_some_and(|auth| token_is_expiring(auth.access_expires_at, 60))
+}
+
+/// [`safe_refresh_if_needed`] (or, with `force`, [`force_refresh`]) for a
+/// caller that cannot wait on it: the daemon's control loop, which a refresh
+/// (an HTTP call, behind a cross-process lock it may wait up to 45 s for)
+/// would otherwise hold long enough to miss its WebSocket's pong deadline.
+///
+/// Runs on its own `StateStore` and hands back the auth to adopt — already
+/// persisted, see [`StateStore::adopt_persisted_auth`]. `current` is the
+/// caller's view of the tokens, which is what the expiry check and the
+/// `force` comparison are made against.
+pub async fn refresh_detached(
+    backend: BackendClient,
+    current: AuthState,
+    force: bool,
+) -> Result<AuthState> {
+    let mut store = tokio::task::spawn_blocking(StateStore::load)
+        .await
+        .map_err(|e| HostError::Backend(format!("state load task failed: {e}")))??;
+    store.state.auth = Some(current);
+    refresh_with_lock(&backend, &mut store, force).await?;
+    store.state.auth.ok_or(HostError::NotLoggedIn)
+}
+
 async fn refresh_with_lock(
     backend: &BackendClient,
     store: &mut StateStore,
