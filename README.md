@@ -1,11 +1,22 @@
 # Thumbdesk
-> A real terminal in your pocket, with authenticated WebRTC.
+> Your whole desk, on your phone.
 
-Thumbdesk turns your phone into a real PTY for the machines you care about — your dev box, a homelab Pi, a fleet of edge servers. On the preferred direct or TURN-relayed WebRTC path, traffic is protected by DTLS end to end, and from host agent 2.1 terminal, file and control data is sealed again inside it with keys from a hybrid post-quantum exchange (ML-KEM-768 + X25519). When WebRTC is unavailable, the backend relays terminal frames, agent chat and file operations sealed end to end with the same kind of keys. Older apps and agents fall back as documented in the [security architecture](https://thumbdesk.com/security/).
+Thumbdesk gives you the terminal, screen, files and live stats of your Mac, PC, Linux boxes and servers, on your phone. Pair with a QR code: no port forwarding, no SSH keys, no VPN. The phone and the host agent talk over WebRTC, directly or through TURN, and the backend only introduces them and relays their handshake.
 
 **Get Thumbdesk:** [App Store](https://apps.apple.com/us/app/pocketshell/id6764135099) · [Google Play](https://play.google.com/store/apps/details?id=app.pocketshell.mobile) · [Website](https://thumbdesk.com/)
 
 This repository is the **public releases channel** for the Thumbdesk host agent, the program that runs on the machine you want to reach: signed release binaries, install packaging, and the npm wrapper. Most of the host agent's source is closed, but the parts you would read to decide whether to trust it are published under Apache-2.0 in [`crates/host-core/`](crates/host-core/): pairing, signaling crypto and the post-quantum layer, the backend client and wire models, token and secret storage, the local audit log, and update verification. The protocol is written up field by field in [`docs/protocol.md`](docs/protocol.md). The mobile apps (iOS / Android) and the backend control plane that brokers pairing and signaling are closed-source.
+
+### What you get
+
+- **Terminal.** A real PTY that lives on the machine: close the app, lose signal, switch networks, and you come back to the same shell with everything it printed meanwhile. tmux and screen sessions show up to attach to.
+- **Screen.** See and control the screen of a Mac, a Windows PC or a Linux desktop, with the phone as a trackpad or tap-to-click, pinch to zoom, and the machine's sound.
+- **Web Desk.** Open [web.thumbdesk.com](https://web.thumbdesk.com) on any computer, scan its QR from the app, and that browser can view and control the machine's screen and move files both ways, until you end it from the phone.
+- **Files.** Browse, edit, preview, and move files between the phone and your machines, or from one machine straight to another.
+- **Stats and alerts.** CPU, memory, disk, network and temperatures live, with history, the busiest processes, and a push when a threshold is crossed or a machine goes offline.
+- **Projects.** A repository as a workspace: the code, a terminal in that folder, git, and your dev server rendered live on the phone.
+- **Coding agents.** Claude Code, Codex and Grok sessions on your machines, on the Lock Screen and in the Dynamic Island: chat with an agent in the app, answer its permission requests, or resume a session in a real terminal.
+- **SSH hosts too.** Any server you can already SSH into works without the agent, and the app can install and pair the agent there for you.
 
 ```
 ┌──────────┐                         ┌──────────────┐                          ┌──────────┐
@@ -13,11 +24,11 @@ This repository is the **public releases channel** for the Thumbdesk host agent,
 │ (closed) │                         │   (closed)   │                          │  (agent) │
 └────┬─────┘                         └──────────────┘                          └────┬─────┘
      │                                                                              │
-     └──── WebRTC datachannel (DTLS) · ED25519-pinned SDP transcript ──── PTY ───┘
-                       (preferred terminal path; fallback documented separately)
+     └──── WebRTC (DTLS + post-quantum sealing) · ED25519-pinned SDP transcript ────┘
+                 terminal · screen · files · stats (relay fallback documented below)
 ```
 
-On authenticated WebRTC sessions, the backend cannot substitute a peer: the DTLS certificate fingerprint is bound into a signed SDP transcript verified against the device's long-term ED25519 pairing key. Direct and TURN-relayed WebRTC payloads are end-to-end encrypted. The backend also handles presence, alerts, lightweight metric history, and the signaling relay. Terminal frames, agent chat and file operations on that relay are sealed with ChaCha20-Poly1305 under keys from a host-signed hybrid ML-KEM-768 + X25519 exchange, so the backend forwards ciphertext. With an app or agent older than 2.1, relayed terminal frames are readable by the backend in transit, and if the file key exchange fails, small file operations can fall back to TLS only. See the [security architecture](https://thumbdesk.com/security/) for exact data paths and limitations.
+On authenticated WebRTC sessions, the backend cannot substitute a peer: the DTLS certificate fingerprint is bound into a signed SDP transcript verified against the device's long-term ED25519 pairing key. Direct and TURN-relayed WebRTC payloads are end-to-end encrypted, and from host agent 2.1 terminal, file and control data is sealed again inside them with keys from a hybrid post-quantum exchange (ML-KEM-768 + X25519). The backend also handles presence, alerts, lightweight metric history, and the signaling relay. Terminal frames, agent chat and file operations on that relay are sealed with ChaCha20-Poly1305 under keys from a host-signed hybrid exchange, so the backend forwards ciphertext. With an app or agent older than 2.1, relayed terminal frames are readable by the backend in transit, and if the file key exchange fails, small file operations can fall back to TLS only. See the [security architecture](https://thumbdesk.com/security/) for exact data paths and limitations.
 
 > Host↔host direct file transfer (a Pro feature) is anchored to the mobile device as introducer: the phone signs an attestation binding both hosts' long-term public keys to the transfer, and each host verifies it against the mobile pubkey pinned at pairing — so the backend can relay SDP but cannot substitute a peer's identity. See [Security model](#security-model).
 
@@ -92,9 +103,7 @@ thumbdesk --version
 
 ### Building from source
 
-Not supported: the host agent is closed source going forward, and
-Thumbdesk's backend is not self-hostable. Use the signed pre-built
-binaries above.
+Not supported. The files in [`crates/host-core/`](crates/host-core/) are a source mirror for review, not a crate that builds on its own: they import private modules. Thumbdesk's backend is not self-hostable either. Use the signed pre-built binaries above.
 
 ## Pair and run
 
@@ -124,6 +133,8 @@ Get-Content -Wait "$HOME\.thumbdesk\daemon.log" # windows (PowerShell)
 `thumbdesk daemon stop` and `thumbdesk daemon restart` stop and restart the
 service.
 
+Already reach the machine over SSH? Add it in the app as an SSH host, and the app can install the agent there and pair it for you, after you confirm.
+
 The QR carries a short-lived claim plus the host's public key, so the mobile app pins the host identity at pair time rather than trusting a backend-relayed field. To re-pair an existing host onto a different account, run `thumbdesk pair --reset` — this wipes the local identity before generating a fresh QR.
 
 The daemon connects out to the signaling backend over WSS and waits for a peer offer. When your phone wants a session, the backend signals; the data channel is end-to-end encrypted between phone and host.
@@ -132,9 +143,9 @@ The daemon connects out to the signaling backend over WSS and waits for a peer o
 
 ## Project workspace, Git, and dev servers
 
-Thumbdesk's host agent now supports the mobile project workspace in addition to raw terminal access:
+Besides the terminal, the host agent serves the app's project workspace:
 
-- **Projects.** The agent discovers recent Claude Code and Codex project directories from local session metadata, returns a capped project tree for the mobile sidebar, and supports filename/content search while skipping heavy directories such as `.git` and `node_modules`.
+- **Projects.** The agent lists the project folders of your Claude Code, Codex, Grok and Antigravity sessions and the git repositories you worked in recently (read from `.git` files, without running `git`), returns a capped project tree, and supports filename and content search while skipping heavy directories such as `.git` and `node_modules`.
 - **Git.** The mobile app can inspect repository status, view diffs and commit history, stage/unstage/discard files, commit, pull, push, list branches, and switch or create branches. Mutating actions are audited locally on the host.
 - **Local dev-server preview.** The mobile app can render a local web app running on the host, such as Vite, Next.js, webpack-dev-server, Rails, Django, or Flask. HTTP, Server-Sent Events, and WebSocket traffic tunnel over the encrypted WebRTC data channel, so HMR and framework error overlays work in the in-app preview.
 
@@ -163,44 +174,44 @@ Two planes, deliberately separated. The **control plane** (HTTPS + WebSocket to 
 flowchart TB
     subgraph Mobile["📱  Mobile app  (closed source)"]
         direction TB
-        M_auth["Email OTP → JWT<br/>(15 min access · 30 day refresh)"]
+        M_auth["Email OTP · Apple · Google → JWT<br/>(15 min access · 30 day refresh)"]
         M_key["ED25519 device key<br/>Expo SecureStore"]
-        M_ui["Terminal · Files · Stats<br/>Projects · Git · Dev server preview<br/>Agent chat · Alerts · Workspaces"]
+        M_ui["Terminal · Screen · Files · Stats<br/>Projects · Git · Dev server preview<br/>Agent chat · Alerts · Web Desk approval"]
         M_ws["Signaling WS client<br/>/ws/mobile"]
         M_rtc["WebRTC peer<br/>(react-native-webrtc)"]
     end
 
     subgraph Backend["☁️  Backend control plane  (closed source)"]
         direction TB
-        B_api["FastAPI · /api/v1/*<br/>auth · devices · pairing · sessions<br/>presence · turn · alerts · workspaces"]
+        B_api["FastAPI · /api/v1/*<br/>auth · devices · pairing · sessions<br/>presence · turn · alerts · desk links"]
         B_ws["ConnectionManager<br/>/ws/mobile  ·  /ws/host<br/>signaling relay only"]
         B_pg[("PostgreSQL<br/>users · hosts · sessions<br/>trusted_devices · audit_log")]
         B_redis[("Redis<br/>presence · live stats<br/>rate-limit · pub/sub relay")]
         B_turn["TURN server<br/>(rotating HMAC creds)"]
     end
 
-    subgraph Host["🖥️  Host agent  (this repo)"]
+    subgraph Host["🖥️  Host agent  (closed; trust layer published in crates/host-core)"]
         direction TB
-        H_cli["thumbdesk CLI<br/>pair · daemon · devices · stats · expose"]
+        H_cli["thumbdesk CLI<br/>pair · daemon · devices · expose · update"]
         H_key["ED25519 host key<br/>OS keychain"]
-        H_ws["transport.rs<br/>WS client → /ws/host"]
+        H_ws["transport.rs · tls.rs<br/>WS client → /ws/host"]
+        H_crypto["signaling_crypto.rs · pq.rs · dc_seal.rs<br/>signed transcripts · hybrid keys · sealing"]
         H_rtc["webrtc_manager.rs<br/>peer-per-mobile-device"]
-        H_pty["pty.rs · discovery.rs<br/>tmux / screen / shell"]
-        H_stats["stats.rs · files.rs · git.rs<br/>http_forward.rs · ws_forward.rs<br/>agent_session.rs · alerts.rs"]
+        H_work["pty.rs · screen · files · stats.rs<br/>git.rs · http_forward.rs · agent_session.rs"]
     end
 
     M_auth -. "HTTPS · JWT" .-> B_api
-    M_ws  -. "WSS · signaling<br/>session_offer / answer<br/>ice_candidate · stats_offer<br/>files_offer · agent_offer" .-> B_ws
+    M_ws  -. "WSS · signed signaling<br/>offers / answers · ICE<br/>sealed agent chat · sealed relay terminal" .-> B_ws
     H_cli -. "HTTPS · pair / refresh" .-> B_api
-    H_ws  -. "WSS · signaling<br/>session_ack · session_event<br/>alert · host_summary<br/>stats_snapshot" .-> B_ws
+    H_ws  -. "WSS · signaling<br/>session_ack · alerts<br/>host_summary · stats_snapshot" .-> B_ws
 
     B_api --- B_pg
     B_ws  --- B_redis
     B_api --- B_turn
 
-    M_rtc <==>|"WebRTC data channels — E2E encrypted, never touches backend<br/><br/><b>terminal</b> (PTY bytes) · <b>stats</b> (JSON ~1 Hz)<br/><b>files</b> (framed JSON + chunks) · <b>http-{hostId}</b> (dev-server preview)<br/><b>agent-{id}</b> (Claude / Codex stdio)<br/><br/>P2P direct  ·  TURN relay only when NAT blocks P2P"| H_rtc
+    M_rtc <==>|"WebRTC — DTLS, each data channel sealed again; never touches the backend<br/><br/><b>terminal</b> (PTY bytes) · <b>stats</b> (JSON ~1 Hz) · <b>fs2</b> (files)<br/><b>screen</b> (video, sound, input) · <b>http-{hostId}</b> (dev-server preview)<br/><br/>P2P direct  ·  TURN relay only when NAT blocks P2P"| H_rtc
 
-    B_turn -. "TURN relay path<br/>(opaque to backend)" .-> M_rtc
+    B_turn -. "TURN relay path<br/>(ciphertext only)" .-> M_rtc
     B_turn -. "TURN relay path" .-> H_rtc
 
     classDef mobile  fill:#1e3a5f,stroke:#4a90e2,color:#fff
@@ -208,7 +219,7 @@ flowchart TB
     classDef host    fill:#2d4a3e,stroke:#5cb88c,color:#fff
     class M_auth,M_key,M_ui,M_ws,M_rtc mobile
     class B_api,B_ws,B_pg,B_redis,B_turn backend
-    class H_cli,H_key,H_ws,H_rtc,H_pty,H_stats host
+    class H_cli,H_key,H_ws,H_crypto,H_rtc,H_work host
 ```
 
 ### Session establishment (the happy path)
@@ -222,25 +233,26 @@ sequenceDiagram
 
     Note over M,H: Both sides are already authed and connected to /ws/mobile and /ws/host.
 
-    M->>B: POST /api/v1/sessions  (host_id, purpose=terminal)
-    B-->>M: 201 · session_id  (state = REQUESTED)
-    M->>B: WS  session_offer  (SDP, signed)
+    M->>B: POST /api/v1/sessions  (host_id, purpose, open_auth signed by the device key)
+    B->>H: session_request  (open_auth relayed as is)
+    H->>H: verify open_auth against the pinned device key · check trust and permission · spawn or attach PTY
+    H-->>B: session_ack { accepted: true }
+    B-->>M: session_ack
+    M->>B: session_offer  (SDP + post-quantum offer, ws_auth signed)
     B->>H: relay  session_offer
-    H->>H: verify ED25519 sig over SDP · spawn PTY
-    H-->>B: WS  session_ack { accepted: true }
-    B-->>M: relay  session_ack  → state = APPROVED
-    H->>B: WS  session_answer  (SDP)
+    H->>H: verify ws_auth
+    H->>B: session_answer  (SDP + post-quantum answer, signed with the host key)
     B->>M: relay  session_answer
-    M-->>H: WS  ice_candidate (× N, both directions, via backend)
-    H-->>M: WS  ice_candidate (× N)
+    M->>M: verify the answer against the host key pinned from the QR
+    M-->>H: ice_candidate (× N, both directions, via backend)
 
     rect rgba(92, 184, 140, 0.15)
-      Note over M,H: ── WebRTC data channel established ──
-      M-->>H: terminal · keystrokes (DTLS over WebRTC datachannel)
+      Note over M,H: ── DTLS handshake, then a signed challenge on each data channel ──
+      M-->>H: terminal · keystrokes (sealed, inside DTLS)
       H-->>M: terminal · PTY output
       H-->>M: stats · JSON snapshots ~1 Hz
       M-->>H: files · list / read / write
-      Note right of B: Backend sees zero bytes of this traffic.
+      Note right of B: Direct: the backend sees none of it. TURN: ciphertext only.
     end
 
     Note over M,H: On host disconnect, state becomes DETACHED. PTY survives — mobile can rejoin.
@@ -250,13 +262,14 @@ sequenceDiagram
 
 | Plane | Carrier | Payload |
 |---|---|---|
-| Auth | HTTPS `/api/v1/auth/*` | OTP, JWT issue / refresh, host pair / re-auth |
-| Signaling | WSS `/ws/mobile`, `/ws/host` | `session_offer` · `session_answer` · `ice_candidate` · `session_event` · `stats_offer` · `files_offer` · `agent_offer` · `alert` · `host_summary` · `available_sessions` |
+| Auth | HTTPS `/api/v1/auth/*` | Email OTP, Apple and Google sign-in, JWT issue / refresh, host pair / re-auth |
+| Signaling | WSS `/ws/mobile`, `/ws/host` | `session_request` · `session_offer` · `session_answer` · `ice_candidate` · `session_event` · `stats_offer` · `files_offer` · `screen_offer` · `x25519_public_key` (hybrid key exchange) · `alert` · `host_summary` · `available_sessions` |
 | Presence + lightweight metrics | WSS `/ws/host` | `heartbeat` (host_id, active_sessions, app_version) · `host_summary` (cpu%, ram%) · `stats_snapshot` and `stats_minute_batch` (cpu/mem/disk/load/battery/net IO/temps — **no processes, no command lines, no logged-in users**) |
 | Metrics history (Pro) | HTTPS `/api/v1/presence/hosts/{id}/stats/history*` | minute / 30-min / hourly / daily aggregates served from PostgreSQL — used by the history charts even when no live session is active |
-| **Terminal I/O (preferred)** | **WebRTC `terminal` channel** | **PTY bytes protected by DTLS; the backend is not in this channel** |
+| **Terminal I/O (preferred)** | **WebRTC `terminal` channel** | **PTY bytes protected by DTLS and sealed again per channel; the backend is not in this channel** |
 | **Live stats (rich)** | **WebRTC `stats` channel** | **Top-50 processes · per-core CPU · logged-in users · network connections · OS info · hostname — never touches backend** |
-| **File, project, and Git ops** | **WebRTC `files` channel** | **Framed JSON + base64 chunks (sentinel `\x00PSFC`) · project discovery/tree/search · git status/diff/log/stage/commit/pull/push/branch** |
+| **File, project, and Git ops** | **WebRTC `fs2-` channel** | **Binary frames (sentinel `\x00PSF2`): listings, reads, writes, streamed uploads and downloads, folder watches · project discovery/tree/search · git status/diff/log/stage/commit/pull/push/branch** |
+| **Screen** | **WebRTC screen peer** | **Video and sound over DTLS-SRTP; input, clipboard and Web Desk files on sealed data channels. Never relayed through the backend** |
 | **Dev-server preview** | **WebRTC `http-{hostId}` channel** | **HTTP requests, response streams, SSE, and WebSocket/HMR frames forwarded to exposed `localhost:<port>` only** |
 | **Agent chat** | **WSS signaling relay, sealed** | **The coding agent's JSON lines, ChaCha20-Poly1305 per device under a host-signed hybrid post-quantum key; the backend forwards ciphertext. Older host agents may send it over TLS only, which the app labels** |
 | Terminal relay | WSS signaling | While WebRTC is starting or unavailable. Sealed per viewer under a hybrid post-quantum key with agent 2.1 and the 2.1 apps; with older ones, TLS only and readable by the backend in transit. Frames from the phone are signed and replay-checked |
@@ -285,7 +298,7 @@ Long-lived secrets (host private key, refresh token) live in the OS keychain via
 
 ### Host↔host transfer trust model
 
-The destination host verifies the source's SDP signature against a public key carried inside a *mobile-signed introducer attestation*, not a backend-relayed field. At transfer-initiation time the mobile app signs `(transfer_id, src_host_id, src_host_pubkey, dst_host_id, dst_host_pubkey, expires_at, nonce)` with its long-term device key; both hosts verify that signature against the mobile pubkey they pinned at pairing. The attestation is short-lived (≤ 5 min), bound to a single `transfer_id`, and both hosts additionally check that their own `host_id`+`public_key` match the attested values. Backend can relay SDP but cannot substitute a peer's identity. See `crates/host-core/src/signaling_crypto.rs` (`verify_host_transfer_attestation`) and `crates/host-core/src/daemon.rs` (`extract_and_verify_mobile_attestation`).
+The destination host verifies the source's SDP signature against a public key carried inside a *mobile-signed introducer attestation*, not a backend-relayed field. At transfer-initiation time the mobile app signs `(transfer_id, src_host_id, src_host_pubkey, dst_host_id, dst_host_pubkey, expires_at, nonce)` with its long-term device key; both hosts verify that signature against the mobile pubkey they pinned at pairing. The attestation is short-lived (≤ 5 min), bound to a single `transfer_id`, and both hosts additionally check that their own `host_id`+`public_key` match the attested values. Backend can relay SDP but cannot substitute a peer's identity. The attestation also binds the source and destination paths and the size, and from 2.1 whether the destination takes the post-quantum exchange, so the backend cannot downgrade the transfer either. See `verify_host_transfer_attestation` in [`crates/host-core/src/signaling_crypto.rs`](crates/host-core/src/signaling_crypto.rs) and section 7 of [`docs/protocol.md`](docs/protocol.md).
 
 ### Known gaps
 
