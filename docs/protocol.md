@@ -1,8 +1,8 @@
 # Thumbdesk protocol: pairing, sessions and sealed signaling
 
-This document describes how a phone running the Thumbdesk app and a machine running the Thumbdesk host agent establish trust and open connections, and what each party can and cannot do along the way. It matches host agent 2.0.0 and the 2.0 apps. The host-side implementation of everything here is published in [`../crates/host-core/src/`](../crates/host-core/src/) (`pairing_proof.rs`, `signaling_crypto.rs`, `api.rs`, `transport.rs`, `models.rs`, `auth.rs`); where this document and that code disagree, the code is right and the document has a bug.
+This document describes how a phone running the Thumbdesk app and a machine running the Thumbdesk host agent establish trust and open connections, and what each party can and cannot do along the way. It matches host agent 2.1.0 and the 2.1 apps; sections 11 and 12 cover what 2.1.0 added. The host-side implementation of everything here is published in [`../crates/host-core/src/`](../crates/host-core/src/) (`pairing_proof.rs`, `signaling_crypto.rs`, `pq.rs`, `dc_seal.rs`, `tls.rs`, `api.rs`, `transport.rs`, `models.rs`, `auth.rs`); where this document and that code disagree, the code is right and the document has a bug.
 
-Conventions: byte strings are base64 (standard alphabet, padded) unless stated; timestamps are Unix seconds except where an ISO-8601 string is shown; signatures are Ed25519 over the UTF-8 bytes of the string shown; `|` is a literal pipe in a joined string. Every signed string starts with a domain tag so a signature made for one purpose cannot be presented for another. The tags keep their original `pocketshell-` names because they are shared with apps already installed.
+Conventions: byte strings are base64 (standard alphabet, padded) unless stated; timestamps are Unix seconds except where an ISO-8601 string is shown; signatures are Ed25519 over the UTF-8 bytes of the string shown; `|` is a literal pipe in a joined string. Every signed string starts with a domain tag so a signature made for one purpose cannot be presented for another. The tags keep their original `pocketshell-` names because they are shared with apps already installed; tags added in 2.1.0 start with `thumbdesk-`, and every earlier tag and string stays byte-identical.
 
 | Tag | Signed by | Purpose |
 |---|---|---|
@@ -16,6 +16,13 @@ Conventions: byte strings are base64 (standard alphabet, padded) unless stated; 
 | `pocketshell-host-caps-v1` | host key | the capabilities the host advertises in that exchange |
 | `pocketshell-host-transfer-v1` | device key | the phone's attestation for a host-to-host transfer |
 | `pocketshell-files-v1` | (HKDF info) | key derivation for sealed signaling |
+| `thumbdesk-session-open-v2` | device key | a session open that also asks for sealed relay terminal frames (section 11.3) |
+| `thumbdesk-hybrid-kex-v1` | host key | the host's half of the hybrid relay key exchange (section 11.2) |
+| `thumbdesk-sdp-v2` | host key | the host's hybrid WebRTC answers (section 11.4) |
+| `thumbdesk-sdp-offer-v2` | host key | a source host's hybrid offer in a host-to-host transfer (section 11.5) |
+| `thumbdesk-desk-grant-v1` | device key | the phone admits one browser to Web Desk (section 12) |
+| `thumbdesk-relay-v1` | (HKDF info) | key derivation for a hybrid relay scope |
+| `thumbdesk-dc-v1` | (HKDF info) | key derivation for a sealed data channel |
 
 ## 1. Parties and keys
 
@@ -172,7 +179,7 @@ Phone                          Backend                         Host
 
 Stats, screen and files channels follow the same offer, answer, ICE and `\0PSAU` steps with their own `*_offer` types. A revoked device's channels are closed at the host's next trusted-device sync.
 
-**Relay mode.** While WebRTC is connecting or cannot connect, keystrokes travel as `signal` messages (`payload.channel = "terminal"`), each signed per section 4, and output returns over the same socket. These frames are protected by TLS to and from the backend but are readable by it in transit; the app shows a SIGNALING badge while this is the path. Screen sharing never uses the relay.
+**Relay mode.** While WebRTC is connecting or cannot connect, keystrokes travel as `signal` messages (`payload.channel = "terminal"`), each signed per section 4, and output returns over the same socket. These frames are protected by TLS to and from the backend but are readable by it in transit; the app shows a SIGNALING badge while this is the path. From host agent 2.1.0 with a 2.1 app they are sealed end to end instead (section 11.3). Screen sharing never uses the relay.
 
 ## 6. Sealed signaling
 
@@ -195,6 +202,8 @@ File operations that go through the relay, and agent chat, are encrypted end to 
 
 If the exchange fails, the app can fall back to TLS-only frames for small file operations, and the app labels the connection accordingly. Large transfers need a WebRTC channel regardless.
 
+From 2.1.0 the key comes from a hybrid post-quantum exchange when both sides support it (section 11.2); the cipher, nonces and replay rule above stay the same.
+
 ## 7. Host-to-host transfers
 
 A file can move directly between two hosts the same account has paired. Neither host has pinned the other's key, so the phone, which both trust, introduces them with an attestation:
@@ -206,7 +215,7 @@ A file can move directly between two hosts the same account has paired. Neither 
 sig = Ed25519( "pocketshell-host-transfer-v1|v|mobile_device_id|transfer_id|src_host_id|src_host_public_key|dst_host_id|dst_host_public_key|expires_at|nonce|<json src_path>|<json dst_path>|size" )
 ```
 
-Each host verifies the signature with the phone key it pinned at pairing, requires `expires_at` to be in the future and at most five minutes away, and checks that its own `host_id` and public key appear in the attested slot it is playing. The WebRTC offer and answer between the hosts are then signed with the host keys named in the attestation (`sdp_sig`, as in section 5), so the backend can relay the handshake but cannot substitute a peer. Version 1 attestations omit the paths and size.
+Each host verifies the signature with the phone key it pinned at pairing, requires `expires_at` to be in the future and at most five minutes away, and checks that its own `host_id` and public key appear in the attested slot it is playing. The WebRTC offer and answer between the hosts are then signed with the host keys named in the attestation (`sdp_sig`, as in section 5), so the backend can relay the handshake but cannot substitute a peer. Version 1 attestations omit the paths and size. Version 3 appends `|dst_pq` (`0` or `1`), which decides whether the transfer uses the hybrid exchange (section 11.5).
 
 ## 8. Windows and replay protection, in one place
 
@@ -220,12 +229,14 @@ Each host verifies the signature with the phone key it pinned at pairing, requir
 | Host-to-host attestation | both hosts | at most 5 minutes ahead |
 | Sealed frame | receiver | strictly increasing counter per direction |
 | Data-channel challenge | host | one fresh 32-byte nonce per channel |
+| Sealed data-channel message | receiver | implicit counter per direction; a gap or reorder fails the tag |
+| Web Desk grant | host | issued at most 60 seconds ahead, used by `expires_at` + 30 seconds, window at most 300 seconds |
 
 ## 9. What the backend can and cannot do
 
-It can: see who is talking to whom and when; refuse to relay, or delay a revocation by up to 30 seconds; read terminal frames that pass through the relay path in section 5; read unsealed file operations if the exchange in section 6 fails; stop the agent or change its alert thresholds (section 4); start a terminal process that nothing can read from or type into (section 5).
+It can: see who is talking to whom and when; refuse to relay, or delay a revocation by up to 30 seconds; read terminal frames that pass through the relay path in section 5 when the app or the agent predates 2.1 (section 11.3); read unsealed file operations if the exchange in section 6 fails; stop the agent or change its alert thresholds (section 4); start a terminal process that nothing can read from or type into (section 5).
 
-It cannot: pair a phone of its own choosing to a host, except by dropping the proof entirely, which 2.0.0 still accepts for older apps (section 2.4); make a phone accept a key for a host other than the one on the QR (sections 2.3 and 5); read from or type into a session, open a channel, or start a share as a trusted phone (sections 4 and 5); read sealed file operations or agent chat (section 6); read anything that crosses a direct or TURN WebRTC path; or trigger a self-update of the agent (section 4).
+It cannot: pair a phone of its own choosing to a host, except by dropping the proof entirely, which 2.0.0 still accepts for older apps (section 2.4); make a phone accept a key for a host other than the one on the QR (sections 2.3 and 5); read from or type into a session, open a channel, or start a share as a trusted phone (sections 4 and 5); read sealed file operations or agent chat (section 6); read anything that crosses a direct or TURN WebRTC path; admit a browser to Web Desk (section 12); force two 2.1 peers back to the classical exchange (section 11); or trigger a self-update of the agent (section 4).
 
 ## 10. Test vectors
 
@@ -243,5 +254,102 @@ proof, device_add = o2NFwP82sB9xfwfFrVWXntL8KA6VdeSgxprRyaRFMaI
 ```
 
 The reauth payload is pinned by `build_reauth_payload_format_is_stable` in `api.rs`: `pocketshell-reauth-v1\nh-123\n2026-05-04T03:40:00+00:00`.
+
+The post-quantum layer has its vectors in [`pq-test-vectors.json`](pq-test-vectors.json), generated from fixed seeds, scalars and salt by `writes_the_pq_test_vectors` in `pq/tests.rs`, which fails if the committed file differs. The app and Web Desk check the same file. It covers `ek`, `ct`, both shared secrets, `prk`, `th`, a relay key, a channel key, the signed strings of sections 11.2, 11.4 and 11.5, a sealed data-channel message of each kind in each direction, and a sealed relay terminal frame of each kind.
+
+## 11. Post-quantum protection (2.1.0)
+
+Every key the phone, Web Desk and the host agent agree on comes from a **hybrid** exchange: ML-KEM-768 (FIPS 203) together with X25519. A key falls only if both are broken, so recorded traffic stays safe against a future quantum computer, and it is never weaker than the X25519-only exchange it extends. TLS (`X25519MLKEM768`) and OpenSSH (`mlkem768x25519-sha256`) combine the two the same way. Signatures stay Ed25519: they only have to hold during the handshake, and breaking them later does not decrypt anything recorded. The code is `pq.rs` (exchange, derivations, signed strings) and `dc_seal.rs` (data channels).
+
+**Rules that hold everywhere.**
+- *Additive.* Each new field sits beside the old ones. A peer that predates 2.1 ignores it, and the exchange runs exactly as in sections 5 to 7.
+- *The responder decides, and signs the decision.* The initiator always offers the hybrid; the responder answers with hybrid fields inside a signed transcript, or with the old signed answer. The offer is covered by the initiator's `ws_auth` payload hash, so a relay cannot strip it, and the answer is signed by the responder's pinned key, so a relay cannot replace a hybrid answer with a classical one. An answer with hybrid fields to an exchange that did not offer them is rejected.
+- *Once sealed, never plaintext.* A side that negotiated sealing for a channel or a relay scope drops plaintext frames of a sealed kind on it.
+
+Encodings as elsewhere in this document; `H(x)` is SHA-256 and `||` is concatenation.
+
+### 11.1 The exchange
+
+Initiator I (the phone, the browser, or the source host), responder R.
+
+1. I makes an X25519 key pair `(x_i, X_i)` and an ML-KEM-768 key pair from a fresh 64-byte seed, and sends `X_i` and the encapsulation key `ek` (1184 bytes).
+2. R checks `ek` (the FIPS 203 encapsulation-key check) and rejects a low-order `X_i`. It makes `(x_r, X_r)` and a fresh 32-byte `salt`, and encapsulates to `ek`, giving the ciphertext `ct` (1088 bytes) and `ss_kem`. `ss_x = X25519(x_r, X_i)`.
+3. I rejects a low-order `X_r`, computes `ss_x = X25519(x_i, X_r)` and decapsulates `ct` to `ss_kem`.
+4. Both: `prk = HKDF-Extract(SHA-256, salt, ss_kem || ss_x)`, ML-KEM first as in TLS.
+5. `th = H(X_i || X_r || H(ek) || H(ct))` binds every derived key to every public value: each key's HKDF `info` starts with its tag and contains `th`.
+
+The ephemeral secrets are wiped after use. ML-KEM is never used without X25519.
+
+### 11.2 Relay scopes: sealed file operations and agent chat
+
+The `x25519_public_key` exchange of section 6 gains the hybrid. The phone adds `"kem": "mlkem768x25519-v1"` and `"kem_public_key": b64(ek)`. A host that takes it adds `"kem": "mlkem768x25519-v1"` and `"kem_ciphertext": b64(ct)` to `x25519_key_response`, where `public_key` and `salt` keep their meaning, and `sig` then covers
+
+```
+thumbdesk-hybrid-kex-v1|host_id|mobile_device_id|session_id|b64(X_i)|b64(X_r)|b64(H(ek))|b64(H(ct))|salt_b64|sig_nonce_b64|sig_ts
+```
+
+in place of the `pocketshell-x25519-v1` string. The capability signature is unchanged; a 2.1 host lists `pq-relay-v1` in it. Here `session_id` is the relay scope (`agent:…`, `term:…`, or a files session id). The scope's key is `HKDF-Expand(prk, "thumbdesk-relay-v1" || th || session_id, 32)`, used by the same ChaCha20-Poly1305 cipher with the same direction-and-counter nonces as section 6.
+
+### 11.3 Terminal on the relay
+
+Before 2.1, relay terminal frames (section 5, relay mode) were readable by the backend. With a 2.1 host and app:
+
+- **Capability.** The phone decides from the signed `pq-relay-v1` capability, never from whether frames happen to arrive sealed.
+- **Scope.** The phone holds one relay scope per host for terminals, `term:<host_id>:<mobile_device_id>`, set up with the exchange in 11.2.
+- **Opting in.** To such a host the phone marks every session open and join with `pq_relay: 1`, signed so a relay cannot strip it. A new session's `open_auth` is version 2, `{ "v": 2, "pq_relay": 1, "nonce", "ts", "signature" }`, over `thumbdesk-session-open-v2|host_id|mobile_device_id|purpose|<hash of attach_target>|pq_relay|nonce|ts`; a version 2 block whose marker was removed or changed fails verification and the open is refused. A `session_join` carries `pq_relay: 1` in its payload, covered by its `ws_auth`. Older hosts get version 1 as before.
+- **Per viewer, never plaintext.** The host seals each frame for each opted-in viewer with that viewer's key and addresses it to that device alone. Until a viewer that sent the marker has its `term:` key, the host sends it nothing on the relay, then resumes from the viewer's offset, so nothing is lost and nothing goes out in the clear. A viewer without the marker (an older app) gets plaintext, addressed to it alone. Once a device holds a `term:` key, the host seals all of that device's relay terminal and control frames, and refuses plaintext file requests over `signal` from it.
+- **Frame.** `channel`, `offset` and `session_id` stay in clear for routing and gap detection and are repeated inside the seal, so a frame cannot be moved to another session or position. The sealed plaintext is `u8 kind || u16be(len(session_id)) || session_id || u64be(offset) || body`, sent as `"sealed": { "n": nonce, "c": ciphertext }` in place of `data_b64`. Kinds: `0x01` output, `0x02` snapshot (screen size and mode stay in clear), `0x03` phone input, `0x04` phone resize or control.
+
+### 11.4 Data channels
+
+Every peer the phone creates (`session_offer`, `stats_offer`, `files_offer`, `screen_offer`) adds `"pq": { "v": 1, "x25519": b64(X_i), "mlkem_ek": b64(ek) }` to the offer payload, under its `ws_auth`. A 2.1 host answers with `"pq": { "v": 1, "x25519": b64(X_r), "mlkem_ct": b64(ct), "salt": b64 }` and signs the answer with
+
+```
+thumbdesk-sdp-v2|sdp_type|sig_nonce_b64|sig_ts|b64(H(X_i))|b64(H(ek))|b64(X_r)|b64(H(ct))|salt_b64|sdp
+```
+
+in place of `pocketshell-sdp-v1`. An answer without `pq` is verified the old way and its channels stay unsealed. (This string signs `H(X_i)` where 11.2 and 11.5 sign `X_i`; both bind the key, and implementations follow each string as written.) The peer's `prk` lives as long as the peer connection and is wiped when it closes; a renegotiation on a live peer keeps it.
+
+Each channel still starts with the `\0PSAU` challenge of section 5. When the peer is hybrid, after it succeeds both sides derive
+
+```
+k_ch = HKDF-Expand(prk, "thumbdesk-dc-v1" || th || u16be(len(label)) || label || N_psau, 32)
+```
+
+where `N_psau` is the 32 raw bytes of that channel's challenge nonce, so a reopened channel with the same label never reuses a key. The PSAU messages themselves stay plaintext; the host adds `"pq": 1` to a successful `auth_result`. From the phone, every message after its `auth_response` is sealed; from the host, every message after `auth_result`. Each sealed message is one binary message, `ChaCha20-Poly1305(k_ch, nonce = u32be(direction) || u64be(counter), u8 kind || payload)` with no associated data: kind `0x00` for a binary message and `0x01` for text, direction 0 from the phone and 1 from the host, and a counter that starts at 0 and goes up by one per message. Channels are ordered and reliable, so the counter is implicit and a missing, repeated or reordered message fails the tag. The legacy `files-` and `agent-` channels, used only by older apps, are not sealed.
+
+### 11.5 Host-to-host transfers
+
+An older destination would reject a hybrid offer, and falling back on failure would let a relay force the classical exchange, so the phone decides inside what it already signs: the version 3 attestation of section 7 ends with `|dst_pq`, and the phone sets it to `1` only when the destination's signed capabilities, from a verified key exchange, list `pq-relay-v1`. The source offers the hybrid exactly when the attestation is version 3 with `dst_pq` 1, and signs that offer with
+
+```
+thumbdesk-sdp-offer-v2|sig_nonce_b64|sig_ts|b64(X_i)|b64(H(ek))|sdp
+```
+
+A destination that sees `pq` in an offer signed the old way rejects it. The answer is signed as in 11.4. The `host-transfer-{id}` channel is sealed as in 11.4, except that with no PSAU, `N_psau` is `H(transfer_id)` (the peer is new for every transfer) and sealing starts with the first message; direction 0 is source to destination.
+
+### 11.6 The agent's own TLS
+
+Every HTTPS and WSS connection the agent opens (the backend API, the signaling socket, update downloads) uses rustls on the aws-lc-rs provider with `X25519MLKEM768` offered first (`tls.rs`). A server without it picks classical X25519 from the same handshake, so nothing breaks against older servers.
+
+### 11.7 What stays classical
+
+- Screen video and sound travel over WebRTC's SRTP, whose keys come from the classical DTLS handshake. Screen input and file transfers run on data channels and are sealed as in 11.4.
+- Pairing (section 2) and every signature are unchanged.
+- Any exchange where one side predates 2.1 runs exactly as in sections 5 to 7.
+
+## 12. Web Desk: admitting a browser
+
+A browser at `web.thumbdesk.com` can view and control a host's screen and exchange files with it, but only after a phone already paired with that host approves it. The browser shows a QR holding a link id and a key `K` it just generated. The phone scans it with the app's own scanner from that host's screen, checks that the key the backend holds for the link is the `K` in the QR, asks the user, and on Allow signs a grant with its device key:
+
+```
+thumbdesk-desk-grant-v1|host_id|host_public_key|link_id|browser_public_key|phone_device_id|issued_at|expires_at
+```
+
+`host_public_key` is the key the phone pinned, `browser_public_key` is `K` from the QR (not from the backend), and `expires_at` is `issued_at` + 120. The JSON form, `{ "v": 1, …the fields…, "signature" }`, travels through the backend to the browser, which sends it as `desk_grant` beside its first `screen_offer`. That offer's `ws_auth` is signed with `K`.
+
+The host checks the grant against its own records alone and never asks the backend: `v` is 1, `host_id` and `host_public_key` are its own, `phone_device_id` is a trusted phone here with a pinned key and the `shell` permission, the signature verifies with that pinned key, and the times fit the window in section 8. It then verifies the offer's `ws_auth` with `K`. The browser becomes a device held in memory, vouched for by that phone, and gets only the screen and Web Desk file paths. The session ends when the browser's screen peer is gone for 30 seconds, after 30 minutes without input, or when the vouching phone is removed or revoked or ends the session from the app. The browser verifies the host's signed answers against `grant.host_public_key`, and its peer is hybrid and sealed as in 11.4.
+
+So the backend relays the approval but cannot create one: admitting a browser takes a signature from a phone the host pinned at pairing.
 
 Questions and corrections: open an issue on [yashagldit/Thumbdesk](https://github.com/yashagldit/Thumbdesk/issues), or email support@thumbdesk.com for anything sensitive (see [SECURITY.md](../SECURITY.md)).
