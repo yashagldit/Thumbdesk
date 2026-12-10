@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use base64::Engine;
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, AeadInPlace, KeyInit},
     ChaCha20Poly1305, Nonce,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -32,12 +32,25 @@ pub const HOST_TRANSFER_SIGNING_PREFIX: &str = "pocketshell-host-transfer-v1";
 /// `x25519_key_response`. MUST match `HOST_CAPS_SIGNING_PREFIX` in
 /// `mobile/src/services/hostAgentCaps.ts`.
 pub const HOST_CAPS_SIGNING_PREFIX: &str = "pocketshell-host-caps-v1";
+/// Domain separator for a phone's Web Desk grant (`web-desk/PROTOCOL.md` §2).
+/// A new tag, so it carries the new name.
+pub const DESK_GRANT_SIGNING_PREFIX: &str = "thumbdesk-desk-grant-v1";
 
 const HOST_TRANSFER_MAX_LIFETIME_SECS: i64 = 5 * 60;
 
 /// Direction flag for nonce construction — prevents nonce collision between sides.
 const DIRECTION_HOST_TO_MOBILE: u32 = 0x00000001;
 const DIRECTION_MOBILE_TO_HOST: u32 = 0x00000000;
+
+/// A 96-bit ChaCha20-Poly1305 nonce: the 4-byte big-endian direction, then
+/// the 8-byte big-endian counter. [`SessionCipher`] and the sealed data
+/// channels (`crate::pq`) both build theirs this way.
+pub(crate) fn direction_counter_nonce(direction: u32, counter: u64) -> Nonce {
+    let mut nonce = [0u8; 12];
+    nonce[..4].copy_from_slice(&direction.to_be_bytes());
+    nonce[4..].copy_from_slice(&counter.to_be_bytes());
+    nonce.into()
+}
 
 /// Ephemeral X25519 keypair for a single session.
 pub struct EphemeralKeypair {
@@ -128,23 +141,19 @@ impl SessionCipher {
         }
     }
 
-    /// Build a 96-bit nonce: 4 bytes direction + 8 bytes counter.
-    fn build_nonce(direction: u32, counter: u64) -> Nonce {
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[0..4].copy_from_slice(&direction.to_be_bytes());
-        nonce_bytes[4..12].copy_from_slice(&counter.to_be_bytes());
-        *Nonce::from_slice(&nonce_bytes)
-    }
-
-    /// Encrypt a plaintext payload. Returns (nonce_bytes, ciphertext).
-    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    /// The nonce the next outbound message is sealed with.
+    fn send_nonce(&self) -> Nonce {
         let direction = if self.is_host {
             DIRECTION_HOST_TO_MOBILE
         } else {
             DIRECTION_MOBILE_TO_HOST
         };
+        direction_counter_nonce(direction, self.send_counter)
+    }
 
-        let nonce = Self::build_nonce(direction, self.send_counter);
+    /// Encrypt a plaintext payload. Returns (nonce_bytes, ciphertext).
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+        let nonce = self.send_nonce();
         let ciphertext = self
             .cipher
             .encrypt(&nonce, plaintext)
@@ -153,6 +162,18 @@ impl SessionCipher {
         self.send_counter += 1;
 
         Ok((nonce.as_slice().to_vec(), ciphertext))
+    }
+
+    /// [`Self::encrypt`] in place: `buffer` (the plaintext) becomes the
+    /// ciphertext, so no copy of the plaintext is left behind. Returns the
+    /// nonce bytes.
+    pub(crate) fn encrypt_in_place(&mut self, buffer: &mut Vec<u8>) -> Result<Vec<u8>> {
+        let nonce = self.send_nonce();
+        self.cipher
+            .encrypt_in_place(&nonce, b"", buffer)
+            .map_err(|e| anyhow!("encryption failed: {}", e))?;
+        self.send_counter += 1;
+        Ok(nonce.as_slice().to_vec())
     }
 
     /// Decrypt a ciphertext payload. Validates nonce counter for replay protection.
@@ -295,8 +316,9 @@ fn canonical_pair_attest_payload(
 
 /// The message the phone signs. v2 appends the source path, the destination
 /// path (each as a JSON string, so a `|` in a path cannot shift a field) and
-/// the size: `…|<nonce>|"<src_path>"|"<dst_path>"|<size>`. The phone builds
-/// the same string in `mobile/src/services/fileService.ts`.
+/// the size: `…|<nonce>|"<src_path>"|"<dst_path>"|<size>`. v3 appends
+/// `|<dst_pq>` (`0` or `1`) to that. The phone builds the same string in
+/// `mobile/src/services/fileService.ts`.
 fn canonical_host_transfer_attestation_payload(
     attestation: &crate::models::HostTransferAttestation,
 ) -> String {
@@ -323,6 +345,9 @@ fn canonical_host_transfer_attestation_payload(
             json(&attestation.dst_path),
             attestation.size.unwrap_or_default()
         ));
+    }
+    if attestation.v >= 3 {
+        canonical.push_str(&format!("|{}", attestation.dst_pq.unwrap_or_default()));
     }
     canonical
 }
@@ -377,13 +402,19 @@ pub fn verify_host_transfer_attestation(
 ) -> Result<()> {
     match attestation.v {
         1 => {}
-        2 => {
+        2 | 3 => {
             if attestation.src_path.as_deref().is_none_or(str::is_empty)
                 || attestation.dst_path.as_deref().is_none_or(str::is_empty)
                 || attestation.size.is_none()
             {
                 return Err(anyhow!(
-                    "host transfer attestation v2 is missing its paths or size"
+                    "host transfer attestation v{} is missing its paths or size",
+                    attestation.v
+                ));
+            }
+            if attestation.v == 3 && !matches!(attestation.dst_pq, Some(0 | 1)) {
+                return Err(anyhow!(
+                    "host transfer attestation v3 needs dst_pq 0 or 1"
                 ));
             }
         }
@@ -438,6 +469,33 @@ pub fn verify_host_transfer_attestation(
     verify_key
         .verify(canonical.as_bytes(), &signature)
         .map_err(|e| anyhow!("host transfer attestation signature did not verify: {}", e))
+}
+
+/// Decode a stored base64 device public key into a `VerifyingKey`.
+///
+/// The error strings here are load-bearing: `daemon::auth::classify_ws_auth_failure`
+/// matches them by exact prefix to separate cryptographic failures from authz
+/// failures in the audit log. Do not reword them without updating that
+/// classifier.
+pub(crate) fn parse_device_verifying_key(
+    pub_key_b64: &str,
+) -> std::result::Result<VerifyingKey, String> {
+    let pub_key_bytes = base64::engine::general_purpose::STANDARD
+        .decode(pub_key_b64)
+        .map_err(|e| format!("invalid public key base64: {e}"))?;
+    let pub_key_bytes: [u8; 32] = pub_key_bytes
+        .try_into()
+        .map_err(|_| "public key must be 32 bytes".to_string())?;
+    VerifyingKey::from_bytes(&pub_key_bytes).map_err(|e| format!("invalid ed25519 public key: {e}"))
+}
+
+/// Decode a base64 Ed25519 signature. See `parse_device_verifying_key` for why
+/// the error strings must stay verbatim.
+pub(crate) fn parse_ed25519_signature(sig_b64: &str) -> std::result::Result<Signature, String> {
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(sig_b64)
+        .map_err(|e| format!("invalid signature base64: {e}"))?;
+    Signature::from_slice(&sig_bytes).map_err(|e| format!("invalid ed25519 signature: {e}"))
 }
 
 /// Decode a base64-encoded 32-byte Ed25519 seed into a `SigningKey`. The seed
@@ -540,7 +598,7 @@ pub fn sign_host_caps(
 }
 
 /// A fresh 16-byte signature nonce (base64) and the current Unix time.
-fn fresh_nonce_and_ts() -> (String, i64) {
+pub(crate) fn fresh_nonce_and_ts() -> (String, i64) {
     let mut nonce = [0u8; 16];
     OsRng.fill_bytes(&mut nonce);
     (
@@ -550,7 +608,7 @@ fn fresh_nonce_and_ts() -> (String, i64) {
 }
 
 /// Ed25519-sign `payload`, base64-encoded.
-fn sign_b64(signing_key: &SigningKey, payload: &str) -> String {
+pub(crate) fn sign_b64(signing_key: &SigningKey, payload: &str) -> String {
     base64::engine::general_purpose::STANDARD
         .encode(signing_key.sign(payload.as_bytes()).to_bytes())
 }
@@ -804,6 +862,7 @@ mod tests {
             src_path: Some("/home/me/report|v1.pdf".into()),
             dst_path: Some("/srv/in/report.pdf".into()),
             size: Some(4096),
+            dst_pq: None,
         };
         let canonical = canonical_host_transfer_attestation_payload(&att);
         att.sig = base64::engine::general_purpose::STANDARD
@@ -859,9 +918,61 @@ mod tests {
                 .encode(sk.sign(canonical.as_bytes()).to_bytes());
             assert!(verify_host_transfer_attestation(&att, &mobile_pub_b64).is_err());
         }
-        let mut v3 = signed_v2_attestation(&sk);
-        v3.v = 3;
-        assert!(verify_host_transfer_attestation(&v3, &mobile_pub_b64).is_err());
+        let mut v4 = signed_v2_attestation(&sk);
+        v4.v = 4;
+        assert!(verify_host_transfer_attestation(&v4, &mobile_pub_b64).is_err());
+    }
+
+    fn signed_v3_attestation(sk: &SigningKey, dst_pq: Option<u8>) -> crate::models::HostTransferAttestation {
+        let mut att = signed_v2_attestation(sk);
+        att.v = 3;
+        att.dst_pq = dst_pq;
+        let canonical = canonical_host_transfer_attestation_payload(&att);
+        att.sig = base64::engine::general_purpose::STANDARD
+            .encode(sk.sign(canonical.as_bytes()).to_bytes());
+        att
+    }
+
+    /// v3 binds `dst_pq` (§4): verified with it, it decides the source's
+    /// offer; stripped, changed or out of range it does not verify, and a v3
+    /// signature is not a v2 one.
+    #[test]
+    fn a_v3_attestation_binds_dst_pq() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let mobile_pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_bytes());
+        for dst_pq in [0u8, 1] {
+            let att = signed_v3_attestation(&sk, Some(dst_pq));
+            verify_host_transfer_attestation(&att, &mobile_pub_b64).unwrap();
+            assert_eq!(att.destination_takes_pq(), dst_pq == 1);
+            assert_eq!(att.attested_paths().unwrap().size, 4096);
+            // What the source forwards to the destination round-trips.
+            let forwarded: crate::models::HostTransferAttestation =
+                serde_json::from_value(serde_json::to_value(&att).unwrap()).unwrap();
+            assert_eq!(forwarded.dst_pq, Some(dst_pq));
+            verify_host_transfer_attestation(&forwarded, &mobile_pub_b64).unwrap();
+        }
+        let att = signed_v3_attestation(&sk, Some(1));
+        let mut stripped = att.clone();
+        stripped.dst_pq = None;
+        assert!(verify_host_transfer_attestation(&stripped, &mobile_pub_b64).is_err());
+        let mut changed = att.clone();
+        changed.dst_pq = Some(0);
+        assert!(verify_host_transfer_attestation(&changed, &mobile_pub_b64).is_err());
+        let mut as_v2 = att.clone();
+        as_v2.v = 2;
+        as_v2.dst_pq = None;
+        assert!(verify_host_transfer_attestation(&as_v2, &mobile_pub_b64).is_err());
+        // Signed without the field, or with another value: refused.
+        for bad in [None, Some(2)] {
+            let att = signed_v3_attestation(&sk, bad);
+            assert!(verify_host_transfer_attestation(&att, &mobile_pub_b64).is_err());
+        }
+        // v1 and v2 never take the hybrid, whatever an unsigned field says.
+        let mut v2 = signed_v2_attestation(&sk);
+        v2.dst_pq = Some(1);
+        verify_host_transfer_attestation(&v2, &mobile_pub_b64).unwrap();
+        assert!(!v2.destination_takes_pq());
     }
 
     #[test]
@@ -897,12 +1008,39 @@ mod tests {
             src_path: Some("C:\\Users\\me\\a \"b\"|c.txt".into()),
             dst_path: Some("/home/me/naïve\tfile".into()),
             size: Some(1234),
+            dst_pq: None,
         };
         assert_eq!(
             canonical_host_transfer_attestation_payload(&att),
             "pocketshell-host-transfer-v1|2|mdi-1|h2h_1_1700000000000|src|c3JjLXB1Yg==|dst|\
              ZHN0LXB1Yg==|1700000120|AAAAAAAAAAAAAAAAAAAAAA==|\
              \"C:\\\\Users\\\\me\\\\a \\\"b\\\"|c.txt\"|\"/home/me/naïve\\tfile\"|1234"
+        );
+    }
+
+    /// The v3 string: the v2 one plus `|<dst_pq>`.
+    #[test]
+    fn the_v3_canonical_string_appends_dst_pq() {
+        let att = crate::models::HostTransferAttestation {
+            v: 3,
+            mobile_device_id: "mdi-1".into(),
+            transfer_id: "h2h_1_1700000000000".into(),
+            src_host_id: "src".into(),
+            src_host_public_key: "c3JjLXB1Yg==".into(),
+            dst_host_id: "dst".into(),
+            dst_host_public_key: "ZHN0LXB1Yg==".into(),
+            expires_at: 1_700_000_120,
+            nonce: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+            sig: String::new(),
+            src_path: Some("/a|b.txt".into()),
+            dst_path: Some("/srv/in/b.txt".into()),
+            size: Some(1234),
+            dst_pq: Some(1),
+        };
+        assert_eq!(
+            canonical_host_transfer_attestation_payload(&att),
+            "pocketshell-host-transfer-v1|3|mdi-1|h2h_1_1700000000000|src|c3JjLXB1Yg==|dst|\
+             ZHN0LXB1Yg==|1700000120|AAAAAAAAAAAAAAAAAAAAAA==|\"/a|b.txt\"|\"/srv/in/b.txt\"|1234|1"
         );
     }
 

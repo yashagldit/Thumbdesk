@@ -117,19 +117,43 @@ pub async fn safe_refresh_if_needed(backend: &BackendClient, store: &mut StateSt
     refresh_with_lock(backend, store, false).await
 }
 
-/// Rotate tokens even when the local access token looks nowhere near expiry.
+/// Whether the access token is close enough to expiry that
+/// [`safe_refresh_if_needed`] would refresh it. Local and cheap: a JWT `exp`
+/// compare.
+pub fn access_token_expiring(store: &StateStore) -> bool {
+    store
+        .state
+        .auth
+        .as_ref()
+        .is_some_and(|auth| token_is_expiring(auth.access_expires_at, 60))
+}
+
+/// [`safe_refresh_if_needed`] for a caller that cannot wait on it: the
+/// daemon's control loop, which a refresh (an HTTP call, behind a
+/// cross-process lock it may wait up to 45 s for) would otherwise hold long
+/// enough to miss its WebSocket's pong deadline.
 ///
-/// Used when the backend has *rejected* the current access token with a 401 on
-/// a call that has no other explanation (the TURN-credentials fetch). Expiry
-/// says nothing there — the token is locally valid, the server just refuses it
-/// — so [`safe_refresh_if_needed`] would be a no-op and the daemon would keep
-/// presenting a token the backend will not accept.
+/// `force` rotates even when the access token looks nowhere near expiry: for
+/// a 401 on a call with no other explanation (the TURN-credentials fetch),
+/// where expiry says nothing. Failure behaviour is the same either way
+/// (including the signing-key fallback), and callers must rate-limit a forced
+/// refresh: each one burns a refresh-token rotation.
 ///
-/// Failure behavior is identical to the expiry-driven path (including the
-/// signing-key fallback), and `state.auth` is never cleared. Callers MUST
-/// rate-limit: each call burns a refresh-token rotation.
-pub async fn force_refresh(backend: &BackendClient, store: &mut StateStore) -> Result<()> {
-    refresh_with_lock(backend, store, true).await
+/// Runs on its own `StateStore` and hands back the auth to adopt — already
+/// persisted, see [`StateStore::adopt_persisted_auth`]. `current` is the
+/// caller's view of the tokens, which is what the expiry check and the
+/// `force` comparison are made against.
+pub async fn refresh_detached(
+    backend: BackendClient,
+    current: AuthState,
+    force: bool,
+) -> Result<AuthState> {
+    let mut store = tokio::task::spawn_blocking(StateStore::load)
+        .await
+        .map_err(|e| HostError::Backend(format!("state load task failed: {e}")))??;
+    store.state.auth = Some(current);
+    refresh_with_lock(&backend, &mut store, force).await?;
+    store.state.auth.ok_or(HostError::NotLoggedIn)
 }
 
 async fn refresh_with_lock(

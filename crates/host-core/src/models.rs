@@ -59,6 +59,10 @@ pub struct PairAttestation {
 /// when both hosts run an agent that verifies it (older agents refuse any
 /// version but 1); a v1 attestation from an older app is still accepted, and
 /// its unsigned paths are then the request's, as before.
+///
+/// Version 3 is v2 plus `dst_pq` (`docs/pq-wire-contract.md` §4): whether the
+/// phone saw the destination sign `pq-relay-v1`. The source offers the hybrid
+/// exactly when a verified v3 says `dst_pq: 1`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(Default))]
 pub struct HostTransferAttestation {
@@ -82,6 +86,10 @@ pub struct HostTransferAttestation {
     /// the phone asked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    /// v3: `1` when the destination speaks the hybrid host-transfer offer,
+    /// `0` when it does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_pq: Option<u8>,
 }
 
 /// What a v2 [`HostTransferAttestation`] binds beyond the hosts.
@@ -93,6 +101,13 @@ pub struct AttestedTransferPaths {
 }
 
 impl HostTransferAttestation {
+    /// Whether the source offers the hybrid (§4): only on the phone's signed
+    /// word, a verified v3 with `dst_pq: 1`. v1, v2 and `dst_pq: 0` mean the
+    /// classic offer, so a relay cannot make an older destination refuse one.
+    pub fn destination_takes_pq(&self) -> bool {
+        self.v >= 3 && self.dst_pq == Some(1)
+    }
+
     /// The signed paths and size of a verified v2 attestation; None for v1,
     /// whose path fields (if any) are not covered by its signature.
     pub fn attested_paths(&self) -> Option<AttestedTransferPaths> {

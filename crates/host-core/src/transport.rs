@@ -6,7 +6,7 @@ use tokio::time::Duration;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
 use tokio_tungstenite::tungstenite::protocol::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -48,7 +48,7 @@ pub async fn connect_host_ws(
     // A peer that accepts the connection and then says nothing (a captive
     // portal, a wedged proxy) would otherwise hold the daemon here for good:
     // nothing else in it runs while it connects.
-    let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request))
+    let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, crate::tls::connect_ws(request))
         .await
         .map_err(|_| {
             HostError::Backend(format!(
