@@ -1,11 +1,11 @@
 # Thumbdesk
 > A real terminal in your pocket, with authenticated WebRTC.
 
-Thumbdesk turns your phone into a real PTY for the machines you care about — your dev box, a homelab Pi, a fleet of edge servers. On the preferred direct or TURN-relayed WebRTC path, traffic is protected by DTLS end to end. While WebRTC is unavailable, terminal and coding-agent traffic can use a server-readable WSS/TLS fallback; file signaling has a separate key-exchange fallback documented in the [security architecture](https://thumbdesk.com/security/).
+Thumbdesk turns your phone into a real PTY for the machines you care about — your dev box, a homelab Pi, a fleet of edge servers. On the preferred direct or TURN-relayed WebRTC path, traffic is protected by DTLS end to end, and from host agent 2.1 terminal, file and control data is sealed again inside it with keys from a hybrid post-quantum exchange (ML-KEM-768 + X25519). When WebRTC is unavailable, the backend relays terminal frames, agent chat and file operations sealed end to end with the same kind of keys. Older apps and agents fall back as documented in the [security architecture](https://thumbdesk.com/security/).
 
 **Get Thumbdesk:** [App Store](https://apps.apple.com/us/app/pocketshell/id6764135099) · [Google Play](https://play.google.com/store/apps/details?id=app.pocketshell.mobile) · [Website](https://thumbdesk.com/)
 
-This repository is the **public releases channel** for the Thumbdesk host agent, the program that runs on the machine you want to reach: signed release binaries, install packaging, and the npm wrapper. The host agent's source is not published going forward. The mobile apps (iOS / Android) and the backend control plane that brokers pairing and signaling are closed-source too.
+This repository is the **public releases channel** for the Thumbdesk host agent, the program that runs on the machine you want to reach: signed release binaries, install packaging, and the npm wrapper. Most of the host agent's source is closed, but the parts you would read to decide whether to trust it are published under Apache-2.0 in [`crates/host-core/`](crates/host-core/): pairing, signaling crypto and the post-quantum layer, the backend client and wire models, token and secret storage, the local audit log, and update verification. The protocol is written up field by field in [`docs/protocol.md`](docs/protocol.md). The mobile apps (iOS / Android) and the backend control plane that brokers pairing and signaling are closed-source.
 
 ```
 ┌──────────┐                         ┌──────────────┐                          ┌──────────┐
@@ -17,7 +17,7 @@ This repository is the **public releases channel** for the Thumbdesk host agent,
                        (preferred terminal path; fallback documented separately)
 ```
 
-On authenticated WebRTC sessions, the backend cannot substitute a peer: the DTLS certificate fingerprint is bound into a signed SDP transcript verified against the device's long-term ED25519 pairing key. Direct and TURN-relayed WebRTC payloads are end-to-end encrypted. The backend also handles presence, alerts, lightweight metric history, and WSS/TLS fallbacks. Terminal and agent fallback frames are server-readable while relayed. Signaling-based file operations normally add ChaCha20-Poly1305 with X25519/HKDF-derived keys, but the current client can fall back to WSS/TLS if file key exchange fails. See the [security architecture](https://thumbdesk.com/security/) for exact data paths and limitations.
+On authenticated WebRTC sessions, the backend cannot substitute a peer: the DTLS certificate fingerprint is bound into a signed SDP transcript verified against the device's long-term ED25519 pairing key. Direct and TURN-relayed WebRTC payloads are end-to-end encrypted. The backend also handles presence, alerts, lightweight metric history, and the signaling relay. Terminal frames, agent chat and file operations on that relay are sealed with ChaCha20-Poly1305 under keys from a host-signed hybrid ML-KEM-768 + X25519 exchange, so the backend forwards ciphertext. With an app or agent older than 2.1, relayed terminal frames are readable by the backend in transit, and if the file key exchange fails, small file operations can fall back to TLS only. See the [security architecture](https://thumbdesk.com/security/) for exact data paths and limitations.
 
 > Host↔host direct file transfer (a Pro feature) is anchored to the mobile device as introducer: the phone signs an attestation binding both hosts' long-term public keys to the transfer, and each host verifies it against the mobile pubkey pinned at pairing — so the backend can relay SDP but cannot substitute a peer's identity. See [Security model](#security-model).
 
@@ -29,6 +29,10 @@ On authenticated WebRTC sessions, the backend cannot substitute a peer: the DTLS
 .github/workflows/  # the release workflows that sign and publish
 homebrew/           # the Homebrew cask, published to yashagldit/homebrew-thumbdesk
 npm/thumbdesk/      # the `thumbdesk` npm wrapper package
+crates/host-core/   # the published host agent source (Apache-2.0), mirrored with its history
+docs/protocol.md    # pairing, sessions, sealed signaling and post-quantum protection, field by field
+docs/pq-test-vectors.json  # the post-quantum test vectors the agent, the app and Web Desk all check
+SECURITY.md         # how to report a vulnerability
 LICENSE.md          # the host agent's license agreement
 ```
 
@@ -153,7 +157,7 @@ The app can also discover locally listening HTTP servers and request an ephemera
 
 ## How it works
 
-Two planes, deliberately separated. The **control plane** (HTTPS + WebSocket to the backend) carries auth, pairing, presence, SDP offers / answers, and ICE candidates; sensitive signaling messages (file metadata) get an additional ChaCha20-Poly1305 envelope with X25519-derived keys so the backend WS sees only ciphertext. The **data plane** (WebRTC peer connection) carries every byte of your shell — PTY I/O, file chunks, stats samples, agent stdio — directly between phone and host, encrypted by DTLS at the WebRTC layer with the peer cert fingerprint bound into the ED25519-signed SDP.
+Two planes, deliberately separated. The **control plane** (HTTPS + WebSocket to the backend) carries auth, pairing, presence, SDP offers / answers, and ICE candidates; anything sensitive that passes through it (file operations, agent chat, relayed terminal frames) is sealed with ChaCha20-Poly1305 under hybrid post-quantum keys, so the backend WS sees only ciphertext. The **data plane** (WebRTC peer connection) carries PTY I/O, file chunks, stats samples and the screen directly between phone and host, encrypted by DTLS at the WebRTC layer with the peer cert fingerprint bound into the ED25519-signed SDP, and with each data channel sealed again under its own post-quantum key.
 
 ```mermaid
 flowchart TB
@@ -254,11 +258,11 @@ sequenceDiagram
 | **Live stats (rich)** | **WebRTC `stats` channel** | **Top-50 processes · per-core CPU · logged-in users · network connections · OS info · hostname — never touches backend** |
 | **File, project, and Git ops** | **WebRTC `files` channel** | **Framed JSON + base64 chunks (sentinel `\x00PSFC`) · project discovery/tree/search · git status/diff/log/stage/commit/pull/push/branch** |
 | **Dev-server preview** | **WebRTC `http-{hostId}` channel** | **HTTP requests, response streams, SSE, and WebSocket/HMR frames forwarded to exposed `localhost:<port>` only** |
-| **Agent chat** | **WebRTC `agent-{id}` channel** | **Claude / Codex stdio, JSON framed** |
-| Terminal + agent fallback | WSS signaling | Server-readable TLS-protected frames while WebRTC is starting or unavailable; mobile-to-host frames are signed and replay-checked |
-| File signaling fallback | WSS signaling | Normally X25519/HKDF/ChaCha20-Poly1305 encrypted; the current client can fail over to server-readable TLS if key exchange fails. Large streams require WebRTC |
+| **Agent chat** | **WSS signaling relay, sealed** | **The coding agent's JSON lines, ChaCha20-Poly1305 per device under a host-signed hybrid post-quantum key; the backend forwards ciphertext. Older host agents may send it over TLS only, which the app labels** |
+| Terminal relay | WSS signaling | While WebRTC is starting or unavailable. Sealed per viewer under a hybrid post-quantum key with agent 2.1 and the 2.1 apps; with older ones, TLS only and readable by the backend in transit. Frames from the phone are signed and replay-checked |
+| File operations over signaling | WSS signaling | Sealed under a hybrid post-quantum key; if the key exchange fails the app can fall back to TLS only for small operations. Large streams require WebRTC |
 
-On the authenticated WebRTC channels, the backend sees ciphertext at most through TURN and nothing on direct P2P. The WSS fallbacks above have different visibility and are not end-to-end encrypted.
+On the authenticated WebRTC channels, the backend sees ciphertext at most through TURN and nothing on direct P2P. On the signaling relay it forwards sealed frames, except with the older apps and agents noted above.
 
 **What the backend persists.** To deliver the Pro history-chart feature, the backend stores minute-bucket aggregates of numerical metrics (cpu/mem/disk/uptime/load/battery/net IO/disk IO/max temp + collected-at) per host, rolled up into 30-min/hourly/daily over time. It does **not** persist processes, command lines, hostnames, logged-in users, or network connection lists — those flow only over WebRTC and are dropped from Redis after ~35 minutes. Account deletion removes all of the above; see `app/services/account_deletion_service.py`.
 
@@ -269,9 +273,10 @@ On the authenticated WebRTC channels, the backend sees ciphertext at most throug
 | Layer | Primitive |
 |---|---|
 | Identity | ED25519 long-term host & device keys |
-| Handshake | X25519 ephemeral · ED25519-signed SDP transcript binds DTLS cert fingerprint to the device pairing key |
-| Data plane | WebRTC DTLS (transport encryption — AES-GCM by default, ciphersuite negotiated) |
-| Signaling envelope | ChaCha20-Poly1305 AEAD · per-direction keys (wraps sensitive file/control payloads that pass through the backend WS) |
+| Handshake | Hybrid ML-KEM-768 + X25519 ephemeral exchange (X25519 alone with peers older than 2.1) · ED25519-signed SDP transcript binds the DTLS cert fingerprint and the exchange to the device pairing key |
+| Data plane | WebRTC DTLS (transport encryption — AES-GCM by default, ciphersuite negotiated) · each data channel also sealed with ChaCha20-Poly1305 under its own post-quantum key · screen video and sound over DTLS-SRTP |
+| Signaling envelope | ChaCha20-Poly1305 AEAD · per-direction keys (seals file operations, agent chat and relayed terminal frames that pass through the backend WS) |
+| Agent's TLS | rustls on aws-lc-rs, `X25519MLKEM768` offered first |
 | KDF | HKDF-SHA256, domain-separated |
 | Transport | WebRTC P2P · TURN fallback (rotating credentials) |
 | Storage | OS keychain — Apple Keychain · Linux secret-service · Windows DPAPI · 0o600 file fallback for headless Linux |
@@ -292,7 +297,7 @@ Found something? Email `support@thumbdesk.com`. Public issues are fine for non-s
 
 ## Feedback
 
-Issues for the host agent are welcome on this repository; we can't take code contributions here since the source is not published. Issues for the mobile app or the backend are redirected to support@thumbdesk.com.
+Issues for the host agent are welcome on this repository; we can't take code contributions here, since the published source is a mirror of a private repository. Issues for the mobile app or the backend are redirected to support@thumbdesk.com.
 
 ---
 
